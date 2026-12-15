@@ -32,9 +32,9 @@ class SelfFilterTest(unittest.TestCase):
         own = self.surface_points(self.nominal) + rng.normal(0, .01, (1, 3))
         h = self.history([self.nominal])
         self.assertGreater(self.surface.inside(own, h).mean(), .97)
-        # an object 10 cm in front of the right palm, and a wall 0.5 m ahead
+        # an object 13 cm in front of the right palm (6 cm mesh margin, curled fingers: ~10 cm is the hand), a wall 0.5 m ahead
         frames, palms = self.surface.posed(self.nominal, (0., 0., .78), (1., 0., 0., 0.))
-        obj = palms[1] + np.array([.10, 0., 0.]) + rng.normal(0, .005, (200, 3))
+        obj = palms[1] + np.array([.13, 0., 0.]) + rng.normal(0, .005, (200, 3))
         wall = np.column_stack([np.full(400, .5), rng.uniform(-.5, .5, 400), rng.uniform(.1, 1.4, 400)])
         self.assertFalse(self.surface.inside(np.vstack([obj, wall]), h).any())
 
@@ -52,7 +52,7 @@ class SelfFilterTest(unittest.TestCase):
 
     def test_grip_radius_removes_held_object(self):
         _, palms = self.surface.posed(self.nominal, (0., 0., .78), (1., 0., 0., 0.))
-        held = palms[0] + np.array([.08, 0., 0.]) + np.random.default_rng(1).normal(0, .015, (100, 3))   # a box held in front
+        held = palms[0] + np.array([.13, 0., 0.]) + np.random.default_rng(1).normal(0, .015, (100, 3))   # a box held in front
         h = self.history([self.nominal])
         self.assertLess(self.surface.inside(held, h).mean(), .5)                    # default: the object is an obstacle
         near = held[np.linalg.norm(held - palms[0], axis=1) < .14]

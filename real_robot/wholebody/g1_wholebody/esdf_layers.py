@@ -134,9 +134,12 @@ def body_capsules(kin, q, pos, quat, rope_radius=ROPE_RADIUS_M):
     return np.array(a), np.array(b), np.array(r)
 
 
-SURFACE_MARGIN_M = 0.04       # a lidar point this close to the robot's mesh surface is the robot (lidar noise ~2 cm)
+SURFACE_MARGIN_M = 0.06       # a lidar point this close to the robot's mesh surface is the robot (lidar noise ~2 cm; 6 cm
+                              # since 2026-12-16: walking bag 32 -> 4 false points, tools/self_filter_replay.py)
 SCAN_SWEEP_S = 0.05           # a lidar point's time = its scan's centre +- half a scan (10 Hz): see BodySurface.inside
-BODY_POINTS = Path(__file__).with_name('body_points.npz')      # tools/make_body_points.py
+# tools/make_body_points.py; the Dex3 fingers curled as on the robot (tools/curl_body_points.py; the training model has
+# them open, 7.5 cm longer, and the real thumbs stood out of the filter)
+BODY_POINTS = Path(__file__).with_name('body_points_dex3.npz')
 
 
 class BodySurface:

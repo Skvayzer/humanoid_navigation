@@ -195,8 +195,7 @@ function initPanel(context) {
   speed.addEventListener("input", () => { speedSent = Date.now(); speedText.textContent = Number(speed.value).toFixed(2) + " m/s"; });
   speed.addEventListener("change", () => { speedSent = Date.now(); send(T.speed, Number(speed.value).toFixed(2)); });
   speedRow.append(el("span", { color: "var(--label)" }, "speed"), speed, speedText);
-  const goalText = el("div", { marginTop: "6px", color: "var(--text2)" });
-  robot.append(opRow, speedRow, goalText);
+  robot.append(opRow, speedRow);
 
   // obstacles
   const obs = section("Obstacles");
@@ -227,9 +226,7 @@ function initPanel(context) {
   }, { minWidth: "40px", padding: "4px 7px" });
   poseRow.append(labelled("x", x), labelled("y", y), labelled("yaw°", yaw), rot(-15), rot(15), rot(90));
   const hint = el("div", { marginTop: "5px", fontSize: "12px", color: "var(--muted)", lineHeight: "1.45" });
-  hint.append(el("div", null, "3D · Place obstacle: click the spot, then click the direction (on an obstacle: turns it)"),
-    el("div", null, "3D · Select / move obstacle: click an obstacle to select it; click the floor to move the selected one"),
-    el("div", null, "the tool buttons: top right of the 3D view"));
+  hint.textContent = "or in 3D: place · select / move (tools top right)";
   const actRow = row();
   actRow.style.marginTop = "6px";
   const add = button("Add", "#1f9d4a", "add this obstacle", () => {
@@ -339,9 +336,6 @@ function initPanel(context) {
       if (Date.now() - speedSent > 1500 && typeof s.speed === "number") { speed.value = String(s.speed); }
       speedText.textContent = Number(speed.value).toFixed(2) + " m/s";
     }
-    const g = s.goal_xy || s.route_goal;
-    goalText.textContent = "goal " + (g ? "(" + fmt(g[0]) + ", " + fmt(g[1]) + ")" : "–") + (s.goal_xy ? " · set in 3D" : " · scene") +
-      "   ·   3D · Set goal: click the spot, then the direction";
 
     // obstacles
     for (const [name, b] of srcButtons) {

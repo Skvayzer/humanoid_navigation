@@ -34,7 +34,7 @@ from . import runner as rn
 from .esdf_layers import body_capsules
 from .fields import FieldPlanner, FieldWorker, VirtualScene, GOAL_Z, OBSTACLE_MODES, available_scenes
 from .obstacles import ObstacleSet, TYPES, catalog, item_at, items_from_boxes, scene_spec
-from .frames import PelvisChain, heading, matrix_quat, transform
+from .frames import MOUNTS, PelvisChain, heading, matrix_quat, transform
 from .kinematics import FastKinematics
 from .lowlevel import decode_lowstate, NUM_MOTORS
 
@@ -59,7 +59,7 @@ def parse(argv=None):
                    help='REAL free floor in the map; POLICY is refused without it')
     p.add_argument('--geofence-from-scene', type=float, metavar='MARGIN',
                    help='geofence = scene bounding box + MARGIN (only if that floor is really free)')
-    p.add_argument('--mount', default='unitree_urdf', choices=('unitree_urdf', 'robot_xml'))
+    p.add_argument('--mount', default='fit_2026_12_16', choices=tuple(MOUNTS))   # fitted on the robot 2026-12-16, README
     p.add_argument('--robot-mesh-url', default='http://localhost:8090/g1_meshes',
                    help="where the viewer serves the simplified G1 meshes (/g1_wb/robot markers; real_robot/lichtblick/run.sh)")
     p.add_argument('--speed', type=float, help='operator speed in m/s, for policies trained with one (their policy_contract.json '

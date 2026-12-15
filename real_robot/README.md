@@ -190,7 +190,7 @@ Alternative (needs robot internet): `real_robot/scripts/g1.sh build all`, then `
 
 - [x] `g1.sh validate` passes on the robot; `g1.sh wb shadow` ran ≥ 5 min: step < 15 ms, no overruns, latency < 20 ms
       (2026-10-21, 15 min: p99 9.7 ms, max 19.1 ms, no watchdog trip — see open items)
-- [x] LiDAR mount decided: `unitree_urdf` (stock G1), the default
+- [x] LiDAR mount decided: `fit_2026_12_16` on the real robot (fitted 2026-12-16, open item 3)
 - [ ] Gantry holds the robot, feet ~3 cm above the floor; a second person holds the E-stop
 - [x] Robot in **development (debug) mode** with the Unitree remote, so the vendor controller no longer commands
       (2026-10-21: `/lowcmd` 0 messages in 8 s, one idle vendor endpoint left; `/lowstate` 968 Hz, `mode_machine` 5)
@@ -383,6 +383,16 @@ stopped for our driver (`sudo systemctl stop livox.service`): both bind the same
    0.428 m, 2.93° pitch) is the default everywhere; `robot_xml` (0.419 m, 0°, the training model's site) remains
    selectable. If it is ever in doubt: the executor log now has the SLAM pose (`slam`, `slam_stamp`) next to the
    joints and the pelvis IMU, so a shadow run during mapping is enough to check the mount offline.
+   **2026-12-16, measured on the robot (still, head checked straight):** the Mid-360's own IMU and the SLAM floor
+   agree (LiDAR pitch -2.93 / -2.91 deg to gravity), the torso is at about -1.4 deg (pelvis IMU + waist FK, torso
+   IMU `/secondary_imu`; they differ by ~1 deg among themselves). LiDAR to torso is thus about -1.5 deg: `robot_xml`
+   (0 deg) fits, `unitree_urdf` (+2.93 deg) is off by ~4.4 deg and raised the "head off the URDF" warning. The
+   executor's default is now `robot_xml` (sims and tests keep `unitree_urdf`); the start-up calibration takes the rest.
+   **Fitted the same day** (`tools/mount_fit.py`: the lidar's own arms and shoulders on the model posed per scan,
+   bag `02_arm_motions`, 60 still scans, 11k points, 4.6 mm median): `robot_xml` rotated by roll -1.07, pitch -2.93,
+   yaw +0.96 deg about the torso axes, moved (-0.1, -0.2, -1.9) cm — mount `fit_2026_12_16`, the executor's default
+   since. Both starting mounts converge to it; the IMU calibration agrees in roll/pitch (-1.0 / -2.5 deg). The pitch
+   is Unitree's 2.93 deg with the opposite sign in our chain's convention; the height rests mostly on the shoulders.
 4. ~~**`/lowcmd` QoS and type**~~: on the robot `unitree_hg/msg/LowCmd`, 2 vendor publishers (RELIABLE), 1 subscriber.
 5. ~~**Development mode**~~: verified 2026-10-21 (remote, on the gantry): `/lowcmd` silent afterwards. Was: confirm on our G1 how the vendor controller is released (remote, or MotionSwitcher
    `ReleaseMode`); the executor deliberately never switches modes itself. Check: after the switch `/lowcmd`

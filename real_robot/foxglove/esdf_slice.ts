@@ -3,8 +3,8 @@
 // slider at once. The cube is "esdf-zlib-rowdelta" (each row's byte differences, zlib; ~3.4x smaller than raw) or,
 // in older recordings, raw "mono8". Source of the layouts' esdf_slice script (make_layout_v3*.py, v4.py).
 // Each point carries its own colour and alpha (3D panel: color mode "RGBA (separate fields)"): free space fades out and
-// cells farther than FADE_M from an obstacle are not drawn, so only the obstacles and their margins show; a dashed
-// border marks the window itself.
+// cells farther than FADE_M from an obstacle are not drawn, so only the obstacles and their margins show (the window's
+// border: esdf_window.ts).
 import { Input } from "./types";
 import { PointCloud } from "@foxglove/schemas";
 
@@ -19,9 +19,6 @@ const cache = new Map<number, Uint8Array>();
 let cacheSeq = -1;
 
 const STRIDE = 20;                     // x y z sdf (float32) + r g b a (uint8)
-// the window's border, dashed, at the slice height: where the ESDF is drawn (= the policy's field window)
-const DASH_M = 0.12, GAP_M = 0.08, DOT_M = 0.015;
-const BORDER: [number, number, number, number] = [100, 116, 139, 220];   // slate: reads on light and dark
 const FADE_M = 0.35;                   // sdf at which a cell becomes fully transparent (and is skipped)
 // sdf (m) -> colour; inside an obstacle (sdf < 0) the first stop. Strong at the obstacles' surfaces, a short orange margin,
 // no pale haze: in a room seen by the lidar most of the slice is 0.2-0.5 m from something, and a light, half-transparent
@@ -184,16 +181,7 @@ export default function script(event: Input<"/g1_wb/esdf_cube"> | Input<"/tf">, 
   let data = cache.get(k);
   if (!data) {
     const n = nx * ny, base = k * n, scale = (hi - lo) / 255;
-    const x0 = o[0]! - dx / 2, y0 = o[1]! - dx / 2, x1 = o[0]! + (nx - 0.5) * dx, y1 = o[1]! + (ny - 0.5) * dx;
-    const border: number[][] = [];
-    for (const [ax, ay, bx, by] of [[x0, y0, x1, y0], [x1, y0, x1, y1], [x1, y1, x0, y1], [x0, y1, x0, y0]]) {
-      const len = Math.hypot(bx! - ax!, by! - ay!);
-      for (let t = 0; t < len; t += DOT_M) {
-        if (t % (DASH_M + GAP_M) > DASH_M) continue;
-        border.push([ax! + ((bx! - ax!) * t) / len, ay! + ((by! - ay!) * t) / len]);
-      }
-    }
-    const full = new Uint8Array(STRIDE * (n + border.length));
+    const full = new Uint8Array(STRIDE * n);
     const v = new DataView(full.buffer);
     let m = 0;
     for (let i = 0; i < nx; i++) {
@@ -207,12 +195,6 @@ export default function script(event: Input<"/g1_wb/esdf_cube"> | Input<"/tf">, 
         v.setFloat32(b + 12, d, true);
         full[b + 16] = c[0]; full[b + 17] = c[1]; full[b + 18] = c[2]; full[b + 19] = c[3];
       }
-    }
-    for (const [bx, by] of border) {
-      const b = STRIDE * m++;
-      v.setFloat32(b, bx!, true); v.setFloat32(b + 4, by!, true); v.setFloat32(b + 8, o[2]! + k * dx, true);
-      v.setFloat32(b + 12, FADE_M, true);
-      full[b + 16] = BORDER[0]; full[b + 17] = BORDER[1]; full[b + 18] = BORDER[2]; full[b + 19] = BORDER[3];
     }
     data = full.slice(0, STRIDE * m);
     cache.set(k, data);

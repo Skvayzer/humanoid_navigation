@@ -23,6 +23,11 @@ LIDAR_TO_IMU_T = np.array([-0.011, -0.02329, 0.04412])
 MOUNTS = {
     'robot_xml': dict(xyz=[0.0002835, 0.00003, 0.4188], rpy=[np.pi, 0.0, 0.0]),            # cat/wholebody/robot.xml
     'unitree_urdf': dict(xyz=[0.0002835, 0.00003, 0.428434], rpy=[np.pi, 0.05112069379091391, 0.0]),  # g1_29dof_rev_1_0.urdf
+    # fitted on the Humo G1 (192.168.50.179), 2026-12-16: the lidar's own arms / shoulders on the posed model
+    # (tools/mount_fit.py, bag 02_arm_motions, 60 still scans, 11k points, 4.6 mm median): robot_xml rotated about the
+    # torso axes by roll -1.07, pitch -2.93, yaw +0.96 deg and moved (-0.1, -0.2, -1.9) cm. The IMU calibration agreed
+    # (roll -1.0, pitch -2.5 deg). Height mostly from the shoulders: the least certain part.
+    'fit_2026_12_16': dict(xyz=[-0.0007165, -0.00197, 0.3998], rpy=[3.12291763, -0.05113815, 0.01675516]),
 }
 
 

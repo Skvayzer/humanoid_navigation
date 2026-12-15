@@ -15,6 +15,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 OUT = HERE / 'g1-layout.json'
 ESDF_SCRIPT = HERE.parent / 'foxglove' / 'esdf_slice.ts'
+WINDOW_SCRIPT = HERE.parent / 'foxglove' / 'esdf_window.ts'   # the ESDF window's dashed border
 
 # Palette (light and dark schemes): robot blue, plan violet (executor), goal / route green, ESDF red-orange (danger),
 # lidar slate, obstacles amber / teal / slate (executor), selected obstacle + click cursor fuchsia.
@@ -37,6 +38,7 @@ THREE_D = {
     # colour map, whatever colorMode says (that turned the rgba ESDF slice into turbo)
     'topics': {
         '/g1_wb/virtual_scene': {'visible': True},
+        '/studio_script/esdf_window': {'visible': True},
         '/studio_script/esdf_slice': {'visible': True, 'pointSize': 7, 'pointShape': 'square', 'decayTime': 0,
                                       'colorMode': 'rgba-fields', 'colorField': 'sdf', 'explicitAlpha': 1},
         '/g1_wb/obstacles_band': {'visible': True, 'pointSize': 3.5, 'pointShape': 'circle', 'decayTime': 0,
@@ -58,7 +60,8 @@ PANEL = 'g1-demo.G1 demo!panel'
 LAYOUT = {
     'configById': {'3D!world': THREE_D, PANEL: {}},
     'globalVariables': {'esdf_z': 0.7},
-    'userNodes': {'esdf-slice': {'name': 'esdf_slice', 'sourceCode': ESDF_SCRIPT.read_text()}},
+    'userNodes': {'esdf-slice': {'name': 'esdf_slice', 'sourceCode': ESDF_SCRIPT.read_text()},
+                  'esdf-window': {'name': 'esdf_window', 'sourceCode': WINDOW_SCRIPT.read_text()}},
     'playbackConfig': {'speed': 1},
     'layout': {'direction': 'row', 'splitPercentage': 70, 'first': '3D!world', 'second': PANEL},
 }

@@ -1,5 +1,5 @@
 """Patch the 3D panel of the running viewer container (run.sh start): its single publish button with a hold-for-menu
-(point / pose / pose estimate) becomes three buttons, one per tool, under our names:
+(point / pose / pose estimate) becomes three buttons, one per tool, with our names and icons:
 
   Place obstacle          = publish pose estimate -> /g1_wb/obstacle_pose (click the spot, then the direction)
   Select / move obstacle  = publish point         -> /g1_wb/click_point
@@ -21,11 +21,19 @@ END = ',qt=D&&(0,I.jsx)(yy.A'
 TOOLS = [('pose_estimate', 'Place obstacle: click the spot, then the direction'),
          ('point', 'Select / move obstacle: click it / click the floor'),
          ('pose', 'Set goal: click the spot, then the direction')]
+# our icons (24x24, stroked in the button's colour like the panel's other icons): a hurdle with a "+", a mouse
+# cursor, a finish flag
+ICONS = {'pose_estimate': ['M3 9h18v4H3z', 'M6 13v7', 'M18 13v7', 'M12 1.5v5', 'M9.5 4h5'],
+         'point': ['M5 3l6 16 2.5-6.5L20 10z'],
+         'pose': ['M6 21V3', 'M6 4h12l-3 4.5 3 4.5H6']}
+ICON_JS = ('(0,I.jsx)("svg",{viewBox:"0 0 24 24",width:20,height:20,fill:"none",stroke:"currentColor",strokeWidth:2,'
+           'strokeLinecap:"round",strokeLinejoin:"round",children:' + repr(ICONS).replace("'", '"') +
+           '[K].map((d,n)=>(0,I.jsx)("path",{d},n))})')
 NEW = (START + '(0,I.jsx)(I.Fragment,{children:' + repr([list(t) for t in TOOLS]).replace("'", '"') + '.map(([K,L])=>{'
        'const A=e.publishActive&&e.publishClickType===K;'
        'return(0,I.jsx)(xo.A,{placement:"left",title:A?"Cancel":L,children:(0,I.jsx)(ai.A,{className:s.iconButton,'
        'size:"small",color:A?"info":"inherit",onClick:()=>{A?e.onClickPublish():e.onChangePublishClickType(K)},'
-       '"data-testid":"publish-"+K,children:Rn[K]})},K)})})')
+       '"data-testid":"publish-"+K,children:' + ICON_JS + '})},K)})})')
 
 
 def main(container):

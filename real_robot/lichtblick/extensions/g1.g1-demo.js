@@ -50,6 +50,33 @@ const OPS = [
 ];
 const SOURCES = [["virtual", "#e0701a"], ["real", "#7a7a86"], ["both", "#2f6fdf"]];
 
+// small type icons (24x24 strokes) in the colours of the 3D boxes: hurdle amber, beam teal, wall slate, table brown
+const AMBER = "#f59e0b", TEAL = "#0891b2", SLATE = "#64748b", BROWN = "#92400e";
+const ICONS = {
+  hurdle_10: [AMBER, ["M3 15h18v3H3z", "M6 18v3", "M18 18v3"]],
+  hurdle_20: [AMBER, ["M3 11h18v3H3z", "M6 14v7", "M18 14v7"]],
+  beam_116: [TEAL, ["M4 21V4", "M20 21V4", "M3 4h18v3H3z"]],
+  beam_102: [TEAL, ["M4 21V7", "M20 21V7", "M3 7h18v3H3z"]],
+  gate_047: [SLATE, ["M2 4h6v17H2z", "M16 4h6v17h-6z", "M10 12.5h4", "M10 12.5l1.5-1.5", "M14 12.5l-1.5 1.5"]],
+  wall_2m: [SLATE, ["M2 6h20v14H2z", "M2 13h20", "M8 6v7", "M15 13v7"]],
+  wall_1m: [SLATE, ["M7 6h10v14H7z", "M7 13h10", "M12 6v7"]],
+  column: [SLATE, ["M8 3h8v18H8z"]],
+  table: [BROWN, ["M2 8h20", "M2 8v2h20V8", "M5 10v10", "M19 10v10"]],
+  box: [SLATE, ["M4 8l8-4 8 4v9l-8 4-8-4z", "M4 8l8 4 8-4", "M12 12v9"]],
+};
+const BOX_COLORS = { hurdle: AMBER, beam: TEAL, table_top: BROWN };
+// an <svg> icon for an obstacle type (a scene box: coloured by the category its label starts with)
+function typeIcon(type, label, size) {
+  const [color0, paths] = ICONS[type] || ICONS.box;
+  const color = type === "box" ? BOX_COLORS[String(label || "").split(" ")[0]] || SLATE : color0;
+  const ns = "http://www.w3.org/2000/svg", svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "0 0 24 24", width: size || 18, height: size || 18, fill: "none", stroke: color,
+    "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" })) svg.setAttribute(k, String(v));
+  svg.style.flex = "none";
+  for (const d of paths) { const p = document.createElementNS(ns, "path"); p.setAttribute("d", d); svg.append(p); }
+  return svg;
+}
+
 function el(tag, style, text) {
   const e = document.createElement(tag);
   if (style) Object.assign(e.style, style);
@@ -211,7 +238,13 @@ function initPanel(context) {
   const del = button("Delete", "#b03030", "remove the selected obstacle", () => { if (selected != null) edit({ op: "remove", id: selected }); });
   const deselect = button("New", "var(--btn)", "deselect: the editor adds a new obstacle", () => edit({ op: "select", id: null }));
   actRow.append(add, del, deselect);
-  editor.append(editTitle, type, poseRow, hint, actRow);
+  const typeRow = el("div", { display: "flex", alignItems: "center", gap: "8px" });
+  const typeIconBox = el("div", { width: "22px", height: "22px", display: "flex", alignItems: "center", justifyContent: "center" });
+  const showTypeIcon = (t, label) => typeIconBox.replaceChildren(typeIcon(t, label, 22));
+  type.style.flex = "1"; type.style.width = "auto";
+  typeRow.append(typeIconBox, type);
+  type.addEventListener("change", () => showTypeIcon(type.value));
+  editor.append(editTitle, typeRow, poseRow, hint, actRow);
 
   const listHead = row();
   listHead.style.marginTop = "8px";
@@ -263,6 +296,7 @@ function initPanel(context) {
       const r = el("div", { display: "flex", alignItems: "center", gap: "8px", padding: "4px 6px", borderRadius: "5px",
         cursor: "pointer", background: on ? "var(--selbg)" : "var(--card)", border: on ? "1px solid var(--sel)" : "1px solid transparent" });
       r.append(el("span", { fontWeight: "700", color: on ? "var(--sel)" : "var(--fg)", minWidth: "28px" }, "#" + it.id),
+        typeIcon(it.type, it.label, 18),
         el("span", { flex: "1", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }, it.label),
         el("span", { color: "var(--label)", fontVariantNumeric: "tabular-nums", fontSize: "12px" },
           fmt(it.x) + ", " + fmt(it.y) + " · " + deg(it.yaw).toFixed(0) + "°"));
@@ -346,6 +380,7 @@ function initPanel(context) {
     const cur = s.cursor ? s.cursor.join(",") : "";
     if (cur && cur !== lastCursor) { lastCursor = cur; x.value = s.cursor[0].toFixed(2); y.value = s.cursor[1].toFixed(2); }
     editTitle.textContent = sel ? "Selected #" + sel.id + " · " + sel.label : "New obstacle";
+    showTypeIcon(sel ? sel.type : type.value, sel ? sel.label : "");
     editTitle.style.color = sel ? "var(--sel)" : "var(--fg)";
     editor.style.border = sel ? "1px solid var(--sel)" : "1px solid transparent";
     add.style.display = sel ? "none" : ""; del.style.display = deselect.style.display = sel ? "" : "none";

@@ -5,7 +5,7 @@ every open, so edit it here, not in the app).
 Two panels: the 3D view in the map frame (virtual obstacles with their ids, the ESDF slice that fades out in free
 space, the lidar band the fields use, the robot's sites, pelvis, goal and the plan) and "G1 demo" (extensions/: modes,
 goal, obstacle editor, ESDF height, planner). The 3D panel's tools: Publish pose (drag) = goal, Publish point (click)
-= where an obstacle goes, pose estimate = /initialpose.
+= select / move an obstacle or set the cursor, Publish pose estimate (drag) = place an obstacle (/g1_wb/obstacle_pose).
 
   python3 make_layout.py        (writes g1-layout.json next to it)
 """
@@ -29,7 +29,7 @@ THREE_D = {
               'transforms': {'visible': False, 'showLabel': False, 'axisScale': 0.5, 'lineWidth': 1}},
     'transforms': {},
     'publish': {'type': 'point', 'pointTopic': '/g1_wb/click_point', 'poseTopic': '/g1_wb/goal_pose',
-                'poseEstimateTopic': '/initialpose', 'poseEstimateXDeviation': 0.5, 'poseEstimateYDeviation': 0.5,
+                'poseEstimateTopic': '/g1_wb/obstacle_pose', 'poseEstimateXDeviation': 0.5, 'poseEstimateYDeviation': 0.5,
                 'poseEstimateThetaDeviation': 0.26},
     'layers': {'grid': {'layerId': 'foxglove.Grid', 'visible': True, 'frameId': 'map', 'size': 12, 'divisions': 24,
                         'color': '#80808040', 'lineWidth': 1}},   # grey: visible on both schemes

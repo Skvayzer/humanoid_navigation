@@ -8,5 +8,8 @@
 		expression {query} == ""
 	}
 	redir @bare /?ds=foxglove-websocket&ds.url=ws://{host}:{$G1_FOXGLOVE_PORT:8765}&layoutUrl=http://{hostport}/g1.json 302
+	# revalidate every file on each open (a 304 on localhost): run.sh patches the bundle and the extension changes,
+	# and without this the browser keeps its heuristically cached copy for days
+	header Cache-Control "no-cache"
 	file_server
 }

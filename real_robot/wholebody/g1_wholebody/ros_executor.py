@@ -8,7 +8,8 @@ Inputs   /lowstate (unitree_hg/LowState, raw CDR), /g1_slam/odometry (camera_ini
          /g1_wb/scene (String: a scene name, laid out in front of the robot where it stands now),
          /g1_wb/obstacle_mode (String: virtual | real | both), /g1_wb/goal_pose (PoseStamped, any TF frame: a viewer click),
          /g1_wb/obstacles (String, JSON: add / update / remove / clear / select a typed obstacle, see obstacles.py),
-         /g1_wb/click_point (PointStamped: the viewer's "publish point", shown as the placement cursor),
+         /g1_wb/click_point (PointStamped: the viewer's "publish point": selects / moves an obstacle or sets the cursor),
+         /g1_wb/obstacle_pose (PoseWithCovarianceStamped: the viewer's "publish pose estimate" drag: places an obstacle),
          /g1_slam/obstacles (PointCloud2, camera_init: the real obstacles for 'real' / 'both')
 Outputs  /lowcmd (unitree_hg/LowCmd) ONLY in STAND_UP/STAND/POLICY/DAMP and only with --active;
          /g1_wb/status (JSON), /g1_wb/virtual_scene, /g1_wb/sdf_slice, /g1_wb/pelvis, /g1_wb/goal, /g1_wb/robot (the G1
@@ -32,7 +33,7 @@ from wholebody_core import WHOLEBODY, load_contract, quat_matrix
 from . import runner as rn
 from .esdf_layers import body_capsules
 from .fields import FieldPlanner, FieldWorker, VirtualScene, GOAL_Z, OBSTACLE_MODES, available_scenes
-from .obstacles import ObstacleSet, catalog, items_from_boxes, scene_spec
+from .obstacles import ObstacleSet, TYPES, catalog, item_at, items_from_boxes, scene_spec
 from .frames import PelvisChain, heading, matrix_quat, transform
 from .kinematics import FastKinematics
 from .lowlevel import decode_lowstate, NUM_MOTORS
@@ -230,8 +231,9 @@ class Bridge:
         self.node.create_subscription(String, '/g1_wb/speed', lambda m: self._world('speed', m.data.strip()), 5)   # operator speed, m/s
         self.node.create_subscription(PoseStamped, '/g1_wb/goal_pose', self._goal, 5)
         self.node.create_subscription(String, '/g1_wb/obstacles', lambda m: self._world('edit', m.data.strip()), 10)
-        from geometry_msgs.msg import PointStamped
+        from geometry_msgs.msg import PointStamped, PoseWithCovarianceStamped
         self.node.create_subscription(PointStamped, '/g1_wb/click_point', self._click, 5)
+        self.node.create_subscription(PoseWithCovarianceStamped, '/g1_wb/obstacle_pose', self._place, 5)
         # raw: one callback = store the bytes (the cloud is parsed only when a field request needs it)
         self.node.create_subscription(PointCloud2, '/g1_slam/obstacles', self._obstacles, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.tf = Buffer(); self.tf_listener = TransformListener(self.tf, self.node)
@@ -312,14 +314,17 @@ class Bridge:
         with self.lock:
             self.world.append((kind, value))
 
-    def _map_xy(self, what, frame, p):
-        """A viewer click in whatever frame it was made in -> map xy (None without TF)."""
+    def _map_xy(self, what, frame, p, q=None):
+        """A viewer click in whatever frame it was made in -> map xy (+ yaw of quaternion q) (None without TF)."""
         try:
             from rclpy.time import Time
             tf = self.tf.lookup_transform(self.args.map_frame, frame or self.args.map_frame, Time())
             t = tf.transform
             m = transform(quat_matrix([t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z]), [t.translation.x, t.translation.y, t.translation.z])
-            return (m @ np.array([p.x, p.y, p.z, 1.0]))[:2]
+            xy = (m @ np.array([p.x, p.y, p.z, 1.0]))[:2]
+            if q is None:
+                return xy
+            return np.array([xy[0], xy[1], heading(m[:3, :3] @ quat_matrix([q.w, q.x, q.y, q.z])[:3, :3])])
         except Exception as exc:
             self.node.get_logger().warn('%s in frame %s: no TF to %s (%s)' % (what, frame, self.args.map_frame, exc))
             return None
@@ -328,6 +333,11 @@ class Bridge:
         xy = self._map_xy('goal', msg.header.frame_id, msg.pose.position)
         if xy is not None:
             self._world('goal', xy)
+
+    def _place(self, msg):
+        pose = self._map_xy('obstacle pose', msg.header.frame_id, msg.pose.pose.position, msg.pose.pose.orientation)
+        if pose is not None:
+            self._world('place', pose)
 
     def _click(self, msg):
         xy = self._map_xy('click', msg.header.frame_id, msg.point)
@@ -750,8 +760,21 @@ def main(argv=None):
             return
         if kind == 'goal':
             ok = ex.set_goal(value)
-        elif kind == 'click':
-            world['cursor'] = np.asarray(value, float); ok = True; ex.reason = 'click (%.2f, %.2f)' % tuple(value)
+        elif kind == 'click' and (item_at(obstacles.items, *value) is not None or obstacles.selected is None):
+            hit = item_at(obstacles.items, *value)       # on an obstacle: (de)select it; on the floor, nothing selected: cursor
+            if hit is not None:
+                obstacles.selected = None if hit == obstacles.selected else hit; world['cursor'] = None
+                ex.reason = 'selected #%d' % hit if obstacles.selected is not None else 'deselected #%d' % hit
+            else:
+                world['cursor'] = np.asarray(value, float); ex.reason = 'cursor (%.2f, %.2f)' % tuple(value)
+            ok = True
+        elif kind == 'edit' and edit_op(value) == 'tool':
+            t = json.loads(value).get('type')
+            ok = t in TYPES
+            if ok:
+                obstacles.tool = t; ex.reason = 'drag in 3D adds: %s' % TYPES[t][0]
+            else:
+                ex.reason = 'refused tool %r: unknown type' % t
         elif kind == 'edit' and edit_op(value) == 'select':
             sel = json.loads(value).get('id')
             obstacles.selected = int(sel) if sel is not None and any(i['id'] == int(sel) for i in obstacles.items) else None
@@ -781,6 +804,22 @@ def main(argv=None):
                         ex._check_route()
                     except rn.Fault as exc:
                         ex.reason += ' (%s: go will be refused)' % exc
+        elif kind in ('click', 'place'):                  # click on the floor with a selection: move it there; drag: place
+            x, y = float(value[0]), float(value[1])
+            hit = obstacles.selected if kind == 'click' else item_at(obstacles.items, x, y)
+            if hit is not None:
+                cmd = dict(op='update', id=hit, x=x, y=y) if kind == 'click' else dict(op='update', id=hit, x=x, y=y, yaw=float(value[2]))
+            else:
+                cmd = dict(op='add', type=obstacles.tool, x=x, y=y, yaw=float(value[2]))
+            try:
+                items, sel, text = obstacles.edited(cmd)
+            except (ValueError, TypeError, KeyError) as exc:
+                ok = False; ex.reason = 'refused obstacle %s: %s' % (kind, exc)
+            else:
+                sel = obstacles.selected if cmd['op'] == 'add' else sel    # a dragged-in obstacle is not selected: drag again for the next
+                ok = rebuild(items, sel, world['scene'].start, world['scene'].goal, world['scene'].key)
+                world['cursor'] = None
+                ex.reason = text if ok else ex.reason
         elif kind == 'edit':
             try:
                 items, sel, text = obstacles.edited(json.loads(value))
@@ -897,7 +936,7 @@ def main(argv=None):
                                   mount_correction_deg=None if mount_cal is None else np.round(np.degrees(ex.chain.correction), 1).tolist(),
                                   head_warning=mount_warned,
                                   route_goal=np.round(np.asarray(ex.planner.waypoints[-1], float)[:2], 2).tolist(),
-                                  obstacle_items=obstacles.status(), selected=obstacles.selected,
+                                  obstacle_items=obstacles.status(), selected=obstacles.selected, obstacle_tool=obstacles.tool,
                                   cursor=None if world['cursor'] is None else np.round(world['cursor'], 2).tolist(),
                                   obstacle_types=catalog(), scenes=world['scenes'])
                     if plans is not None:

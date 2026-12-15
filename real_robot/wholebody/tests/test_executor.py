@@ -95,10 +95,11 @@ class ExecutorTest(unittest.TestCase):
         self.assertFalse(ex.command('stand')); self.assertIn('--active', ex.reason)
         self.assertEqual(ex.mode, rn.IDLE)
 
-    def test_policy_requires_geofence(self):
-        ex = self.make(geofence=None)
+    def test_policy_without_geofence(self):
+        ex = self.make(geofence=None)                 # the geofence is optional: no fence, no fence refusal or DAMP
         self.run_steps(ex, 2); ex.command('stand'); self.run_steps(ex, 160)
-        self.assertFalse(ex.command('go')); self.assertIn('geofence', ex.reason)
+        ex.command('go'); self.assertNotIn('geofence', ex.reason)
+        self.run_steps(ex, 20); self.assertNotIn('geofence', ex.reason)
 
     def test_stand_up_ramps_gains_and_pose(self):
         ex = self.make(); self.run_steps(ex, 2)

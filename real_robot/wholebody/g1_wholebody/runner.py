@@ -61,7 +61,7 @@ class Config:
     damp_kd: Optional[np.ndarray] = None    # default: contract kd x 2
     stand_up_s: float = 3.0
     stand_up_kp_start: float = 0.2          # fraction of the contract kp at the start of the ramp
-    geofence: Optional[tuple] = None        # (xmin, xmax, ymin, ymax) of REAL free floor in the map; required for POLICY
+    geofence: Optional[tuple] = None        # (xmin, xmax, ymin, ymax) of REAL free floor in the map; optional (None: no fence)
     use_imu_tilt: bool = True
     imu_heading: bool = True                # heading between SLAM updates from the pelvis IMU (offset fixed at the scan time)
     allow_active: bool = False              # the node sets this only with --active; otherwise motors are never driven
@@ -286,8 +286,6 @@ class Executor:
         return s
 
     def _check_policy_preconditions(self, now):
-        if self.cfg.geofence is None:
-            raise Fault('POLICY needs a geofence of real free floor (config geofence)')
         if self.fields is None:
             raise Fault('no fields yet')
         if self.fields_time is None or now - self.fields_time > self.cfg.limits.fields_timeout_s:
@@ -451,9 +449,10 @@ class Executor:
             self._check_obstacles(now)
             if pelvis is not None:
                 x, y, z = pelvis[0]
-                xmin, xmax, ymin, ymax = self.cfg.geofence
-                if not (xmin <= x <= xmax and ymin <= y <= ymax):
-                    raise Fault('outside geofence (%.2f, %.2f)' % (x, y))
+                if self.cfg.geofence is not None:
+                    xmin, xmax, ymin, ymax = self.cfg.geofence
+                    if not (xmin <= x <= xmax and ymin <= y <= ymax):
+                        raise Fault('outside geofence (%.2f, %.2f)' % (x, y))
                 if z < L.min_pelvis_z_m:
                     raise Fault('pelvis height %.2f m' % z)
             if L.max_policy_s > 0 and now - self.policy_started > L.max_policy_s:

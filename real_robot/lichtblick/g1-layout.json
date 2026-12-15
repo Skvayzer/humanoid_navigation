@@ -44,7 +44,7 @@
     "type": "point",
     "pointTopic": "/g1_wb/click_point",
     "poseTopic": "/g1_wb/goal_pose",
-    "poseEstimateTopic": "/initialpose",
+    "poseEstimateTopic": "/g1_wb/obstacle_pose",
     "poseEstimateXDeviation": 0.5,
     "poseEstimateYDeviation": 0.5,
     "poseEstimateThetaDeviation": 0.26

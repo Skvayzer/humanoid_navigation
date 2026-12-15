@@ -73,7 +73,7 @@ drivers keep executing the last command they received.
 | pelvis tilt (STAND, POLICY) | > 25° (pelvis IMU; `--max-tilt-deg`. 45° never fired: the rope holds a falling robot up) |
 | pelvis height (POLICY) | < 0.45 m |
 | joints beyond soft limits (STAND, POLICY) | > 0.2 rad |
-| outside the geofence (POLICY) | always; POLICY is refused without a geofence |
+| outside the geofence (POLICY) | only with `--geofence` / `--geofence-from-scene` (optional since 2026-12-16) |
 | motor temperature | > 90 °C |
 | policy output | non-finite / wrong size |
 | any other exception in the control step | at once (`internal error: …`) |
@@ -81,7 +81,7 @@ drivers keep executing the last command they received.
 There is no run-time limit any more (`Limits.max_policy_s = 0`; it was 180 s for the first gantry runs). In a step the
 remote is read first and a latched DAMP is sent before any perception runs, so neither can be delayed by it.
 `go` and `balance` are **refused**, not damped, on stale fields, stale real obstacles, no fresh SLAM pose, or a route
-that leaves the geofence (a scene laid out at the robot may: its status line says so).
+that leaves the geofence when one is set (a scene laid out at the robot may: its status line says so).
 
 Remote (Unitree controller, read from `LowState.wireless_remote`): **L2+B = DAMP at any time** ·
 L1+Y = reset (DAMP → IDLE) · L1+A = stand · L1+X = balance (policy, goal = here) · R1+A = go · R1+B = stop ·
@@ -90,12 +90,12 @@ left the dead zone; centred = stand; two solvers give a new goal every ~0.35 s, 
 (stand in place); all but L2+B must be held 0.5 s. The whole session from the remote:
 
 ```bash
-real_robot/scripts/g1.sh up --geofence -1 1 -1 1    # SLAM odom + executor (active, IDLE) + Foxglove bridge + motor log
+real_robot/scripts/g1.sh up                          # SLAM odom + executor (active, IDLE) + Foxglove bridge + motor log
 # remote: L1+A stand -> lower the crane -> L1+X balance -> rope slack -> R1+A go ... L2+B damp -> L1+Y reset -> L1+A ...
 real_robot/scripts/g1.sh down
 ```
-Without `--active` the `/lowcmd` publisher is never created. `g1.sh wb active` asks to type `ACTIVE` and
-requires `--geofence`. Stopping the node while active sends 0.5 s of damping first.
+Without `--active` the `/lowcmd` publisher is never created. `g1.sh wb active` asks to type `ACTIVE`; `--geofence`
+is optional. Stopping the node while active sends 0.5 s of damping first.
 
 Not covered by software: a fall in DAMP (that is why the gantry), motors that ignore commands, the vendor
 controller still running (the operator puts the robot in development mode, see the checklist).
@@ -170,18 +170,18 @@ Alternative (needs robot internet): `real_robot/scripts/g1.sh build all`, then `
      policies, and a warning line when the head (LiDAR) is off its URDF mount. Scene and obstacle changes are refused
      while walking; 'real' is refused without a fresh cloud.
    * a **goal by click**: 3D panel → Publish → Pose on the floor → `/g1_wb/goal_pose` → a straight route from the robot
-     (refused unless 0.3 m inside the geofence); standing robots wait for `go` (R1+A), a walking robot turns to it.
+     (with a geofence set: refused unless 0.3 m inside it); standing robots wait for `go` (R1+A), a walking robot turns to it.
    * 3D, following the robot (TF `map → g1_wb_pelvis`): the virtual boxes (orange), the lidar the fields use
      (`/g1_wb/obstacles_band`), the ESDF slice at the height of the **ESDF height** slider (the layout's
      `esdf_slice` script cuts it from `/g1_wb/esdf_cube`, the policy's whole window, zlib-compressed), the 13 body
      sites the policy samples (`/g1_wb/sites`, red = touching … green ≥ 0.3 m), waypoints and path (green), geofence
-     (red), pelvis and goal arrows. `/g1_slam/map`, `/g1_slam/obstacles`, the live scan and (in localize mode)
+     (red, only when set), pelvis and goal arrows. `/g1_slam/map`, `/g1_slam/obstacles`, the live scan and (in localize mode)
      `/g1_slam/prior_map` can be switched on; heavy topics cross the bridge only while subscribed.
    * Indicators: executor mode, and **rope** (`KEEP ROPE: stiff stand / policy waiting / settling`, then
      `standing: rope may slacken`, `walking`, `DAMP`), derived from `/g1_wb/status` by the layout's user script.
    * Plots: step and LowState→command time (budget 18 ms), fields age / solve time / pelvis-to-field-goal distance;
      the status as fields; `/rosout` of the executor (mode changes, DAMP reasons).
-   The viewer can write only `/g1_wb/{operator,scene,obstacle_mode,goal_pose,speed}` and `/initialpose`:
+   The viewer can write only `/g1_wb/{operator,scene,obstacle_mode,goal_pose,speed,obstacles,click_point,obstacle_pose}` and `/initialpose`:
    foxglove_bridge runs in its own DDS domain and `config/viz_domain_bridge.yaml` is the only way back to the robot.
    `G1_VIZ=rosbridge g1.sh viz` still starts the old rosbridge on 9090 (Python, one core, its queue grew to 2 GB).
 4. **Virtual scenes, active** — follow the checklist below; first run with `flat_walk_4m`.
@@ -194,9 +194,9 @@ Alternative (needs robot internet): `real_robot/scripts/g1.sh build all`, then `
 - [ ] Gantry holds the robot, feet ~3 cm above the floor; a second person holds the E-stop
 - [x] Robot in **development (debug) mode** with the Unitree remote, so the vendor controller no longer commands
       (2026-10-21: `/lowcmd` 0 messages in 8 s, one idle vendor endpoint left; `/lowstate` 968 Hz, `mode_machine` 5)
-- [ ] Free floor measured in the map; `--geofence` inside it with ≥ 0.5 m margin; the virtual scene inside the geofence
+- [ ] Free floor measured in the map; the virtual scene inside it (optional `--geofence` with ≥ 0.5 m margin)
 - [ ] `g1.sh slam localize <map>` (or `odom`) running, pose checked in Foxglove
-- [ ] `g1.sh wb active --scene flat_walk_4m --anchor-at-robot --geofence …`, then: `g1.sh op stand` (3 s) →
+- [ ] `g1.sh wb active --scene flat_walk_4m --anchor-at-robot`, then: `g1.sh op stand` (3 s) →
       lower until the feet carry weight → `g1.sh op balance` → **wait for the rope indicator
       `standing: rope may slacken`** (status `policy_wait: null`, `latch: 0`: the policy holds the robot and has come
       to rest; it takes ~1–3 s of steps and up to ~0.25 m first) → slacken the rope → `g1.sh op go`

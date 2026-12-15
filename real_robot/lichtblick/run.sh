@@ -32,6 +32,7 @@ case "${1:-start}" in
       -v "$here/extensions:/src/zurba-extensions:ro" -v "$here/Caddyfile:/etc/caddy/Caddyfile:ro" \
       -v "$here/g1_meshes:/src/g1_meshes:ro" \
       "$image" caddy run --config /etc/caddy/Caddyfile --adapter caddyfile >/dev/null
+    python3 "$here/patch_bundle.py" "$name"     # the 3D panel: three tool buttons instead of one hold-for-menu button
     echo "viewer: http://localhost:$port"
     ;;
   stop) docker rm -f "$name" >/dev/null 2>&1 && echo "viewer stopped" || true ;;

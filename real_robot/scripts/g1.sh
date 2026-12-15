@@ -12,7 +12,7 @@
 #   g1.sh wb active <executor args>           policy may drive the motors (gantry checklist!)
 #   g1.sh wb stop                             stop the executor (it damps for 0.5 s first if active)
 #   g1.sh op <stand|balance|go|stop|damp|reset|shadow|idle>   operator command to the executor
-#   g1.sh up --geofence XMIN XMAX YMIN YMAX [--map NAME] [executor args]   whole stack once, then drive it from the remote
+#   g1.sh up [--geofence XMIN XMAX YMIN YMAX] [--map NAME] [executor args]   whole stack once, then drive it from the remote
 #                                             (--map: localize in NAME, real obstacles = its static ESDF + last 0.5 s of lidar)
 #   g1.sh static-esdf <map> [--extent XMIN XMAX YMIN YMAX]   static ESDF of a saved map (once per map, and again when the
 #                                             obstacle height band changes: the file records it and a stale one is refused)
@@ -20,12 +20,12 @@
 #   g1.sh demo [start|stop] [--fps 10]        AR camera video + bag of what the robot sees, one take per walk
 #   g1.sh viz [start|stop]                    Foxglove bridge (foxglove_bridge behind domain_bridge, ws://localhost:8765 through
 #                                             an SSH tunnel); the viewer may write only /g1_wb/{operator,scene,obstacle_mode,
-#                                             goal_pose,speed,obstacles,click_point} and /initialpose. G1_VIZ=rosbridge:
+#                                             goal_pose,speed,obstacles,click_point,obstacle_pose} and /initialpose. G1_VIZ=rosbridge:
 #                                             the old bridge on 9090. Viewer: real_robot/lichtblick/run.sh on the laptop
 #   g1.sh record-motors [start|stop]          full-rate /lowstate + /lowcmd log (read-only)
 #   g1.sh status | logs [slam|wb]
 # executor args (python -m g1_wholebody.ros_executor --help for all):
-#   --scene NAME (--anchor X Y YAW | --anchor-at-robot) --geofence XMIN XMAX YMIN YMAX
+#   --scene NAME (--anchor X Y YAW | --anchor-at-robot) [--geofence XMIN XMAX YMIN YMAX]   (optional: DAMP outside it)
 #   --policy NAME          a folder of cat/wholebody: robust_delay_v1_u150 (default), stationary_hands_*, dynamic_V7r_u400, ...
 #   --speed M_S            operator-speed policies (V7, V7r): 0.1-0.6, also from the viewer's slider
 #   --plan                 plan-tracking policies (combo_fix_seed0_u150): planner v1 in the loop on the GPU (/g1_wb/plan)
@@ -151,7 +151,6 @@ case "${1:-status}" in
     exists "$wb_name" && { echo "executor already running" >&2; exit 3; }
     extra=(--start shadow)
     if [[ "$sub" == active ]]; then
-      printf '%s\n' "$@" | grep -q -- '--geofence' || { echo "active mode needs --geofence (real free floor in the map)" >&2; exit 2; }
       echo "ACTIVE: the policy may drive all 29 joints. Robot on the gantry, E-stop in hand, area clear."
       read -r -p "Type ACTIVE to continue: " answer; [[ "$answer" == ACTIVE ]] || { echo aborted; exit 1; }
       extra=(--active --start idle)
@@ -240,7 +239,6 @@ case "${1:-status}" in
       "/data/maps/${name}_esdf.npz" --path "/data/maps/${name}_static_path.csv" "$@" ;;
   up)               # the whole stack once (SLAM odom, executor active in IDLE, Foxglove bridge, motor log); then the remote drives it
     shift
-    printf '%s\n' "$@" | grep -q -- '--geofence' || { echo "up needs --geofence XMIN XMAX YMIN YMAX (real free floor round the start mark)" >&2; exit 2; }
     printf '%s\n' "$@" | grep -q -- '--scene' || set -- --scene flat_walk_4m --anchor-at-robot "$@"
     # before anything starts: the viewer image is built apart from the two that g1.sh load brings
     [[ "${G1_VIZ:-foxglove}" != foxglove ]] || need_image g1-rr-foxglove:latest "g1.sh build foxglove (needs internet), or G1_VIZ=rosbridge g1.sh up ..."

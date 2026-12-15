@@ -9,6 +9,10 @@ Commands (/g1_wb/obstacles, std_msgs/String, JSON):
   {"op": "add", "type": T, "x": X, "y": Y, "yaw": YAW_RAD}      -> a new item (selected)
   {"op": "update", "id": N, "x": .., "y": .., "yaw": .., "type": ..}   any subset
   {"op": "remove", "id": N}   {"op": "clear"}   {"op": "select", "id": N | null}   (select changes no fields)
+  {"op": "tool", "type": T}   the type a drag in 3D adds (no world change)
+The 3D panel (executor side): a click on an obstacle selects it, on the floor moves the selected one there (or, with
+nothing selected, sets the cursor); a drag adds an obstacle of the tool type at its start, facing the drag, or, when it
+starts on an obstacle, turns that one to the drag (and centres it on the start).
 """
 import copy
 import math
@@ -62,11 +66,25 @@ def items_from_boxes(boxes, first_id=1):
     return items
 
 
+def item_at(items, x, y, margin=0.15):
+    """The id of the item whose footprint (any part, + margin) holds map point (x, y), or None (the nearest centre wins)."""
+    best = None
+    for it in items:
+        c, s = math.cos(it['yaw']), math.sin(it['yaw'])
+        lx, ly = c * (x - it['x']) + s * (y - it['y']), -s * (x - it['x']) + c * (y - it['y'])
+        if any(abs(lx - dx) <= hx + margin and abs(ly - dy) <= hy + margin for dx, dy, hx, hy, _, _ in item_parts(it)):
+            d = math.hypot(x - it['x'], y - it['y'])
+            if best is None or d < best[0]:
+                best = (d, it['id'])
+    return None if best is None else best[1]
+
+
 class ObstacleSet:
     def __init__(self, items=()):
         self.items = [dict(i) for i in items]
         self.next_id = max([i['id'] for i in self.items], default=0) + 1
         self.selected = None
+        self.tool = 'hurdle_20'                 # what a drag in 3D adds
 
     def reset(self, items):
         self.items = [dict(i) for i in items]

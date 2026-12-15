@@ -7,12 +7,34 @@
 //              mode accepts is enabled
 //   goal       the 3D panel's "Publish pose" (drag) -> /g1_wb/goal_pose
 //   obstacles  source virtual / real / both (/g1_wb/obstacle_mode); typed obstacles by x, y, yaw (/g1_wb/obstacles,
-//              JSON): the 3D panel's "Publish point" (click) fills x, y; the list selects (highlighted in 3D) and
-//              removes; a preset scene loads at the robot (/g1_wb/scene)
+//              JSON), every change applied at once: the 3D panel's "Select / move obstacle" (= publish point, one
+//              click, /g1_wb/click_point) selects an obstacle, moves the selected one, or sets the cursor; "Place
+//              obstacle" (= publish pose estimate, click + click for the direction, /g1_wb/obstacle_pose) places one of
+//              the chosen type (on an obstacle: turns it); the tool buttons are patched in by run.sh (patch_bundle.py);
+//              the list selects (highlighted in 3D) and removes; a preset scene loads at the robot (/g1_wb/scene)
 //   ESDF       the height of the 3D slice (layout variable esdf_z, read by the esdf_slice user script)
 
 const T = { operator: "/g1_wb/operator", mode: "/g1_wb/obstacle_mode", scene: "/g1_wb/scene", speed: "/g1_wb/speed",
             edit: "/g1_wb/obstacles", status: "/g1_wb/status" };
+// The 3D panel's publish tools: advertised here too (same topic, same schema name as the 3D panel uses), because the
+// 3D panel withdraws its own advertisement when it re-renders (Lichtblick: unadvertise in an effect cleanup) and its
+// clicks were then dropped. Our advertisement keeps each topic open for as long as this panel lives.
+const TOOLS = [["/g1_wb/click_point", "geometry_msgs/PointStamped"], ["/g1_wb/goal_pose", "geometry_msgs/PoseStamped"],
+               ["/g1_wb/obstacle_pose", "geometry_msgs/PoseWithCovarianceStamped"]];
+const f64 = (name) => ({ name, type: "float64", isArray: false, isComplex: false });
+const sub = (name, type) => ({ name, type, isArray: false, isComplex: true });
+const HEADER = [{ name: "stamp", type: "time", isArray: false, isComplex: false }, { name: "frame_id", type: "string", isArray: false, isComplex: false }];
+const TOOL_TYPES = new Map(Object.entries({
+  "std_msgs/Header": HEADER,
+  "geometry_msgs/Point": [f64("x"), f64("y"), f64("z")],
+  "geometry_msgs/Quaternion": [f64("x"), f64("y"), f64("z"), f64("w")],
+  "geometry_msgs/Pose": [sub("position", "geometry_msgs/Point"), sub("orientation", "geometry_msgs/Quaternion")],
+  "geometry_msgs/PointStamped": [sub("header", "std_msgs/Header"), sub("point", "geometry_msgs/Point")],
+  "geometry_msgs/PoseStamped": [sub("header", "std_msgs/Header"), sub("pose", "geometry_msgs/Pose")],
+  "geometry_msgs/PoseWithCovariance": [sub("pose", "geometry_msgs/Pose"),
+    { name: "covariance", type: "float64", isArray: true, arrayLength: 36, isComplex: false }],
+  "geometry_msgs/PoseWithCovarianceStamped": [sub("header", "std_msgs/Header"), sub("pose", "geometry_msgs/PoseWithCovariance")],
+}).map(([k, definitions]) => [k, { name: k, definitions }]));
 const MODE_COLORS = { IDLE: "#5a5a66", SHADOW: "#2f6fdf", STAND_UP: "#c88a10", STAND: "#c88a10", POLICY: "#1f9d4a",
                       DAMP: "#d02020" };
 // [command, label, colour, tooltip, enabled(status)]
@@ -72,6 +94,7 @@ function initPanel(context) {
       if (advertisedAs && context.unadvertise) context.unadvertise(t);
       context.advertise(t, type);
     }
+    if (!advertisedAs) for (const [t, schema] of TOOLS) context.advertise(t, schema, { datatypes: TOOL_TYPES });
     advertisedAs = type;
   };
   const send = (topic, data) => {
@@ -108,11 +131,22 @@ function initPanel(context) {
 
   // header: mode, plan, obstacle source, reason
   const head = row("8px");
-  const modeBadge = el("div", { fontSize: "18px", fontWeight: "800", padding: "6px 14px", borderRadius: "8px",
-    background: "var(--badge)", color: "#fff", letterSpacing: "0.04em" }, "NO DATA");
-  const planBadge = el("div", { padding: "5px 10px", borderRadius: "6px", background: "var(--badge)", color: "#fff", fontWeight: "600" }, "plan –");
-  const motors = el("div", { padding: "5px 10px", borderRadius: "6px", background: "var(--badge)", color: "#fff" }, "");
-  head.append(modeBadge, planBadge, motors);
+  // status readouts, not buttons: caption + coloured dot + value, no fill, no rounded box
+  const readout = (caption, big) => {
+    const box = el("div", { display: "flex", flexDirection: "column", gap: "1px", paddingRight: "14px", marginRight: "6px",
+      borderRight: "1px solid var(--line)", cursor: "default" });
+    box.append(el("div", { fontSize: "10px", letterSpacing: "0.08em", textTransform: "uppercase", color: "var(--muted)" }, caption));
+    const line = el("div", { display: "flex", alignItems: "center", gap: "6px" });
+    const dot = el("span", { width: big ? "11px" : "9px", height: big ? "11px" : "9px", borderRadius: "50%", background: "var(--muted)",
+      flex: "none" });
+    const text = el("span", { fontSize: big ? "20px" : "14px", fontWeight: big ? "800" : "600", letterSpacing: big ? "0.03em" : "0" }, "–");
+    line.append(dot, text); box.append(line);
+    return { box, set: (value, color) => { text.textContent = value; text.style.color = color; dot.style.background = color; } };
+  };
+  const modeOut = readout("mode", true), planOut = readout("planner"), motorOut = readout("motors");
+  motorOut.box.style.borderRight = "0";
+  head.style.alignItems = "flex-end";
+  head.append(modeOut.box, planOut.box, motorOut.box);
   const reason = el("div", { marginTop: "6px", minHeight: "18px", fontSize: "13px", color: "var(--text2)", wordBreak: "break-word" }, "waiting for /g1_wb/status …");
   const warning = el("div", { marginTop: "4px", color: "var(--warn)", fontSize: "12px", display: "none" });
   root.append(head, reason, warning);
@@ -165,19 +199,18 @@ function initPanel(context) {
     yaw.value = String(((Number(yaw.value) || 0) + d + 540) % 360 - 180); changed();
   }, { minWidth: "40px", padding: "4px 7px" });
   poseRow.append(labelled("x", x), labelled("y", y), labelled("yaw°", yaw), rot(-15), rot(15), rot(90));
-  const hint = el("div", { marginTop: "5px", fontSize: "12px", color: "var(--muted)" },
-    "3D panel → Publish point → click the floor: fills x, y");
+  const hint = el("div", { marginTop: "5px", fontSize: "12px", color: "var(--muted)", lineHeight: "1.45" });
+  hint.append(el("div", null, "3D · Place obstacle: click the spot, then click the direction (on an obstacle: turns it)"),
+    el("div", null, "3D · Select / move obstacle: click an obstacle to select it; click the floor to move the selected one"),
+    el("div", null, "the tool buttons: top right of the 3D view"));
   const actRow = row();
   actRow.style.marginTop = "6px";
   const add = button("Add", "#1f9d4a", "add this obstacle", () => {
     edit({ op: "add", type: type.value, x: Number(x.value), y: Number(y.value), yaw: rad(Number(yaw.value) || 0) });
   });
-  const apply = button("Apply", "#2f6fdf", "move the selected obstacle here", () => {
-    if (selected != null) edit({ op: "update", id: selected, type: type.value, x: Number(x.value), y: Number(y.value), yaw: rad(Number(yaw.value) || 0) });
-  });
   const del = button("Delete", "#b03030", "remove the selected obstacle", () => { if (selected != null) edit({ op: "remove", id: selected }); });
   const deselect = button("New", "var(--btn)", "deselect: the editor adds a new obstacle", () => edit({ op: "select", id: null }));
-  actRow.append(add, apply, del, deselect);
+  actRow.append(add, del, deselect);
   editor.append(editTitle, type, poseRow, hint, actRow);
 
   const listHead = row();
@@ -206,9 +239,21 @@ function initPanel(context) {
   esdf.append(zRow, legend, legendText, numbers);
 
   // ------------------------------------------------------------------ editor state
-  let selected = null, items = [], lastCursor = "", lastSelected = undefined, typesShown = "", scenesShown = "";
+  let selected = null, items = [], lastCursor = "", lastSelected = undefined, lastSelText = "", typesShown = "", scenesShown = "";
   const fill = (it) => { type.value = it.type; x.value = it.x.toFixed(2); y.value = it.y.toFixed(2); yaw.value = deg(it.yaw).toFixed(0); };
-  function changed() { /* the inputs are applied by Add / Apply only */ }
+  // every change of the selected obstacle is sent at once; with nothing selected the fields are the next Add, and the
+  // type is also what a drag in 3D adds (the executor keeps it: status.obstacle_tool)
+  function changed() {
+    if (selected == null) return;
+    const xv = Number(x.value), yv = Number(y.value);
+    if (x.value === "" || y.value === "" || !isFinite(xv) || !isFinite(yv)) return;
+    edit({ op: "update", id: selected, x: xv, y: yv, yaw: rad(Number(yaw.value) || 0) });
+  }
+  for (const i of [x, y, yaw]) i.addEventListener("change", changed);
+  type.addEventListener("change", () => {
+    if (selected != null) edit({ op: "update", id: selected, type: type.value });
+    else edit({ op: "tool", type: type.value });
+  });
 
   const showList = () => {
     list.replaceChildren();
@@ -231,10 +276,9 @@ function initPanel(context) {
 
   const show = (s) => {
     // header
-    modeBadge.textContent = s.mode || "?";
-    modeBadge.style.background = MODE_COLORS[s.mode] || "var(--badge)";
+    modeOut.set(s.mode || "?", MODE_COLORS[s.mode] || "var(--muted)");
     const p = s.plan;
-    let planState = "no planner", planColor = "var(--badge)";
+    let planState = "no planner", planColor = "var(--muted)";
     if (p) {
       if (p.alive === false) { planState = "planner DOWN"; planColor = "#d02020"; }
       else if (p.error) { planState = "planner ERROR"; planColor = "#d02020"; }
@@ -243,9 +287,8 @@ function initPanel(context) {
       else if (p.valid) { planState = "PLAN"; planColor = "#1f9d4a"; }
       else { planState = "reactive"; planColor = "#c89a10"; }
     }
-    planBadge.textContent = planState; planBadge.style.background = planColor;
-    motors.textContent = s.active_allowed ? "motors allowed" : "motors off";
-    motors.style.background = s.active_allowed ? "#8a2b2b" : "var(--badge)";
+    planOut.set(planState, planColor);
+    motorOut.set(s.active_allowed ? "allowed" : "off", s.active_allowed ? "#d02020" : "var(--muted)");
     const r = String(s.reason || "");
     reason.textContent = r;
     reason.style.color = r.startsWith("refused") ? "var(--bad)" : "var(--text2)";
@@ -264,7 +307,7 @@ function initPanel(context) {
     }
     const g = s.goal_xy || s.route_goal;
     goalText.textContent = "goal " + (g ? "(" + fmt(g[0]) + ", " + fmt(g[1]) + ")" : "–") + (s.goal_xy ? " · set in 3D" : " · scene") +
-      "   ·   3D panel → Publish pose (drag) sets the goal";
+      "   ·   3D · Set goal: click the spot, then the direction";
 
     // obstacles
     for (const [name, b] of srcButtons) {
@@ -286,10 +329,13 @@ function initPanel(context) {
     items = s.obstacle_items || [];
     selected = s.selected == null ? null : s.selected;
     const sel = items.find((i) => i.id === selected);
-    if (selected !== lastSelected) {             // a new selection fills the editor (a click in 3D or the list)
-      lastSelected = selected;
+    const editing = [x, y, yaw, type].includes(document.activeElement);
+    const selNow = sel ? JSON.stringify(sel) : "";
+    if (selected !== lastSelected || (sel && selNow !== lastSelText && !editing)) {   // a new selection / a moved one fills the editor
+      lastSelected = selected; lastSelText = selNow;
       if (sel) fill(sel);
     }
+    if (!sel && s.obstacle_tool && !editing && type.value !== s.obstacle_tool) type.value = s.obstacle_tool;
     // nothing clicked yet: 1.5 m ahead of the robot on the way to the goal, across the path
     if (x.value === "" && s.pelvis_xy && isFinite(s.pelvis_xy[0])) {
       const gg = s.goal_xy || s.route_goal || [s.pelvis_xy[0] + 1, s.pelvis_xy[1]];
@@ -302,7 +348,7 @@ function initPanel(context) {
     editTitle.textContent = sel ? "Selected #" + sel.id + " · " + sel.label : "New obstacle";
     editTitle.style.color = sel ? "var(--sel)" : "var(--fg)";
     editor.style.border = sel ? "1px solid var(--sel)" : "1px solid transparent";
-    add.style.display = sel ? "none" : ""; apply.style.display = del.style.display = deselect.style.display = sel ? "" : "none";
+    add.style.display = sel ? "none" : ""; del.style.display = deselect.style.display = sel ? "" : "none";
     if (sel && sel.type === "box") type.disabled = true; else type.disabled = false;
     showList();
 

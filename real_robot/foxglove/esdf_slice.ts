@@ -1,7 +1,9 @@
 // The policy's ESDF at the height of the "esdf_z" slider: cuts the executor's whole window (/g1_wb/esdf_cube, 2 Hz)
 // into one layer. /tf (~55 Hz, subscribed by the 3D panel anyway) only wakes the script, so the slice follows the
 // slider at once. The cube is "esdf-zlib-rowdelta" (each row's byte differences, zlib; ~3.4x smaller than raw) or,
-// in older recordings, raw "mono8". Source of the layouts' esdf_slice script (make_layout_v3*.py).
+// in older recordings, raw "mono8". Source of the layouts' esdf_slice script (make_layout_v3*.py, v4.py).
+// Each point carries its own colour and alpha (3D panel: color mode "RGBA (separate fields)"): free space fades out and
+// cells farther than FADE_M from an obstacle are not drawn, so only the obstacles and their margins show.
 import { Input } from "./types";
 import { PointCloud } from "@foxglove/schemas";
 
@@ -14,6 +16,30 @@ let shown = "";
 let seq = 0;
 const cache = new Map<number, Uint8Array>();
 let cacheSeq = -1;
+
+const STRIDE = 20;                     // x y z sdf (float32) + r g b a (uint8)
+const FADE_M = 0.35;                   // sdf at which a cell becomes fully transparent (and is skipped)
+// sdf (m) -> colour; inside an obstacle (sdf < 0) the first stop. Strong at the obstacles' surfaces, a short orange margin,
+// no pale haze: in a room seen by the lidar most of the slice is 0.2-0.5 m from something, and a light, half-transparent
+// colour there turns into a murky cloud (worst on a light background). Saturated hues read on light and dark alike.
+const STOPS: [number, number, number, number, number][] = [   // sdf, r, g, b, alpha
+  [0.00, 153, 27, 27, 240],
+  [0.05, 220, 38, 38, 215],
+  [0.15, 249, 115, 22, 150],
+  [0.25, 251, 146, 60, 70],
+  [FADE_M, 253, 186, 116, 0],
+];
+function color(d: number): [number, number, number, number] {
+  if (d <= STOPS[0]![0]) return [STOPS[0]![1], STOPS[0]![2], STOPS[0]![3], 255];
+  for (let i = 1; i < STOPS.length; i++) {
+    const b = STOPS[i]!;
+    if (d <= b[0]) {
+      const a = STOPS[i - 1]!, t = (d - a[0]) / (b[0] - a[0]);
+      return [a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2]), a[3] + t * (b[3] - a[3]), a[4] + t * (b[4] - a[4])];
+    }
+  }
+  return [0, 0, 0, 0];
+}
 
 function b64(s: string): Uint8Array {
   const A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -154,24 +180,31 @@ export default function script(event: Input<"/g1_wb/esdf_cube"> | Input<"/tf">, 
   let data = cache.get(k);
   if (!data) {
     const n = nx * ny, base = k * n, scale = (hi - lo) / 255;
-    data = new Uint8Array(16 * n);
-    const v = new DataView(data.buffer);
+    const full = new Uint8Array(STRIDE * n);
+    const v = new DataView(full.buffer);
+    let m = 0;
     for (let i = 0; i < nx; i++) {
       for (let j = 0; j < ny; j++) {
-        const p = i * ny + j, b = 16 * p;
+        const d = lo + cube.q[base + i * ny + j]! * scale;
+        if (d >= FADE_M) continue;                                 // free space: not drawn
+        const c = color(d), b = STRIDE * m++;
         v.setFloat32(b, o[0]! + i * dx, true);
         v.setFloat32(b + 4, o[1]! + j * dx, true);
         v.setFloat32(b + 8, o[2]! + k * dx, true);
-        v.setFloat32(b + 12, lo + cube.q[base + p]! * scale, true);
+        v.setFloat32(b + 12, d, true);
+        full[b + 16] = c[0]; full[b + 17] = c[1]; full[b + 18] = c[2]; full[b + 19] = c[3];
       }
     }
+    data = full.slice(0, STRIDE * m);
     cache.set(k, data);
   }
   return {
     timestamp: cube.stamp, frame_id: "map",
     pose: { position: { x: 0, y: 0, z: 0 }, orientation: { x: 0, y: 0, z: 0, w: 1 } },
-    point_stride: 16,
-    fields: [{ name: "x", offset: 0, type: 7 }, { name: "y", offset: 4, type: 7 }, { name: "z", offset: 8, type: 7 }, { name: "sdf", offset: 12, type: 7 }],
+    point_stride: STRIDE,
+    fields: [{ name: "x", offset: 0, type: 7 }, { name: "y", offset: 4, type: 7 }, { name: "z", offset: 8, type: 7 }, { name: "sdf", offset: 12, type: 7 },
+             { name: "red", offset: 16, type: 1 }, { name: "green", offset: 17, type: 1 }, { name: "blue", offset: 18, type: 1 },
+             { name: "alpha", offset: 19, type: 1 }],
     data,
   };
 }

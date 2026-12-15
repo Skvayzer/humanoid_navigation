@@ -4,6 +4,6 @@
 set -eo pipefail
 source /opt/ros/humble/setup.bash
 ros2 run domain_bridge domain_bridge /opt/viz_domain_bridge.yaml &
-PYTHONPATH=/opt/viz:${PYTHONPATH:-} python3 /opt/viz/marker_relay.py /g1_wb/virtual_scene &   # Foxy -> Humble Marker layout
+PYTHONPATH=/opt/viz:${PYTHONPATH:-} python3 /opt/viz/marker_relay.py /g1_wb/virtual_scene /g1_wb/plan /g1_wb/robot &   # Foxy -> Humble Marker layout
 ROS_DOMAIN_ID=7 ros2 run foxglove_bridge foxglove_bridge --ros-args --params-file /opt/foxglove_bridge.yaml &
 wait -n; kill 0

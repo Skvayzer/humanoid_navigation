@@ -336,6 +336,31 @@ Seen on the robot and not in simulation: a slack gantry rope stalls the policy ~
 crane for metres, but pushes less near the goal); V7/V7r walk with the pelvis pitched 5-8° back; the 12.5 Hz
 standing oscillation above.
 
+## LiDAR sources (2026-12-15)
+
+`run_slam.sh` detects where the Mid-360 data comes from and FAST_LIO_G1 reads it directly (no converter):
+
+| Source | When | FAST_LIO input | lidar -> IMU rotation |
+|---|---|---|---|
+| `vendor` | `/utlidar/cloud_livox_mid360` (PointCloud2) + `/utlidar/imu_livox_mid360`: Mid-360 wired to the G1 main board (our first G1) | `fastlio_g1.yaml` as is | identity |
+| `livox` | `/livox/lidar` CustomMsg from another `livox_ros_driver2` (e.g. a robot's system service) | `lidar_type 1` | diag(1, -1, -1): that driver's config on the Dex3 G1 rotates the points (not the IMU) by roll 180° |
+| `livox-own` | no LiDAR topic within 5 s: our driver from the SLAM image, `config/livox_mid360.json` (lidar 192.168.123.120 → host 192.168.123.164, no extrinsic) | PointCloud2, `lidar_type 2`, field `timestamp` (ns, absolute) | identity |
+
+`G1_LIVOX_EXTRINSIC_R` (row-major, floats) overrides the rotation; `G1_LIVOX_DRIVER=off` never starts our driver. In all
+`livox*` cases `imu_restamp` is off (the driver stamps the IMU with the sensor clock) and the floor anchor takes FAST-LIO's
+registered scan back to the LiDAR axes instead of parsing the raw scans in Python.
+
+Measured on the Dex3 G1 (192.168.50.179, robot standing still, Jetson Orin NX):
+
+| Source | Driver CPU | SLAM container CPU | Odometry | Pose std, still (x / y / z) | Floor anchor |
+|---|---|---|---|---|---|
+| `livox` (system service, CustomMsg) | 96-106 % | 123 % | 50.1 Hz | 1.1 / 1.7 / 2.0 mm | 1.267 m, rms 1.3 cm |
+| `livox-own` (PointCloud2) | 19 % | 150 % (driver included) | 50.1 Hz | 1.1 / 1.1 / 1.6 mm | 1.265 m, rms 1.2 cm |
+
+Where the driver's core went: rmw_cyclonedds (Foxy) serializes a CustomMsg point by point (CustomPoint is padded, so not
+one memcpy), with a hash lookup per point (gdb samples); a PointCloud2 is one byte array. The system service has to be
+stopped for our driver (`sudo systemctl stop livox.service`): both bind the same UDP ports.
+
 ## Open items (2026-11-19)
 
 1. **Deploy and verify the review fixes on the robot** (`pose_age_ms` 10-60, `mount_correction_deg` near 0 with the

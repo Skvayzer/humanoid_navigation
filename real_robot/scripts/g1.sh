@@ -5,6 +5,7 @@
 #   g1.sh load <archive.tar.gz>               slam + wholebody images built on the laptop (laptop.sh build-robot); the
 #                                             viewer and demo images are built on the robot: g1.sh build foxglove | demo
 #   g1.sh validate                            offline tests of this checkout's code inside the executor image (no network)
+#   g1.sh planner-engines                     TensorRT engines of planner v1 (once per Jetson; needed by wb ... --plan)
 #   g1.sh slam odom | mapping <name> | localize <name>      SLAM container g1-rr-slam (detached)
 #   g1.sh slam stop                           stop SLAM (mapping: waits for the map to be written)
 #   g1.sh wb shadow <executor args>           policy on live data, motors untouched
@@ -19,13 +20,15 @@
 #   g1.sh demo [start|stop] [--fps 10]        AR camera video + bag of what the robot sees, one take per walk
 #   g1.sh viz [start|stop]                    Foxglove bridge (foxglove_bridge behind domain_bridge, ws://localhost:8765 through
 #                                             an SSH tunnel); the viewer may write only /g1_wb/{operator,scene,obstacle_mode,
-#                                             goal_pose,speed} and /initialpose. G1_VIZ=rosbridge: the old bridge on 9090
+#                                             goal_pose,speed,obstacles,click_point} and /initialpose. G1_VIZ=rosbridge:
+#                                             the old bridge on 9090. Viewer: real_robot/lichtblick/run.sh on the laptop
 #   g1.sh record-motors [start|stop]          full-rate /lowstate + /lowcmd log (read-only)
 #   g1.sh status | logs [slam|wb]
 # executor args (python -m g1_wholebody.ros_executor --help for all):
 #   --scene NAME (--anchor X Y YAW | --anchor-at-robot) --geofence XMIN XMAX YMIN YMAX
 #   --policy NAME          a folder of cat/wholebody: robust_delay_v1_u150 (default), stationary_hands_*, dynamic_V7r_u400, ...
 #   --speed M_S            operator-speed policies (V7, V7r): 0.1-0.6, also from the viewer's slider
+#   --plan                 plan-tracking policies (combo_fix_seed0_u150): planner v1 in the loop on the GPU (/g1_wb/plan)
 #   --obstacles virtual|real|both   [--static-map FILE] [--rope-radius 0.5] [--self-filter both|mesh|capsules]
 #   --upper-filter avg4    waist/arm command filter (default: the policy contract's; avg4 stops V7's 12.5 Hz shaking)
 #   --max-tilt-deg 25      fall watchdog   --pitch-bias-deg 0   lean-forward workaround   --no-mount-autocal
@@ -58,8 +61,18 @@ common=(--network host --restart no --user "$(id -u):$(id -g)" --read-only --cap
 # that code takes the same mounts: wb, static-esdf and validate (they used to run whatever the image was built with).
 wb_code=(--mount "type=bind,src=$repo/real_robot/wholebody/g1_wholebody,dst=/opt/wb/g1_wholebody,readonly=true"
          --mount "type=bind,src=$repo/cat/wholebody,dst=/opt/wb/cat/wholebody,readonly=true")
-for f in state_core perception_core wholebody_core wholebody_fields wholebody_sim; do
+for f in state_core perception_core wholebody_core wholebody_fields wholebody_sim plan_tracker flow_plan trt_nets; do
   wb_code+=(--mount "type=bind,src=$repo/cat/$f.py,dst=/opt/wb/cat/$f.py,readonly=true"); done
+# The executor image is ros:foxy (no CUDA). With --plan it gets the Jetson's own TensorRT 8.5 / CUDA 11.4 / cuDNN 8 and the
+# TensorRT Python bindings (host python3.8 = the image's), read-only: the nvidia runtime's l4t.csv mounts only the driver.
+# /dev/nvmap and the GPU nodes are root:video, so the container user needs the video group. LD_LIBRARY_PATH keeps the image's
+# /usr/local/lib first (Unitree's libddsc; ROS's own Cyclone rejects cyclonedds.xml's <Interfaces>).
+gpu=(--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=all --group-add "$(getent group video | cut -d: -f3)"
+     --mount "type=bind,src=/usr/local/cuda-11.4,dst=/usr/local/cuda-11.4,readonly=true"
+     --mount "type=bind,src=/usr/lib/python3.8/dist-packages/tensorrt,dst=/usr/lib/python3/dist-packages/tensorrt,readonly=true"
+     -e LD_LIBRARY_PATH=/usr/local/lib:/opt/hostlib:/usr/local/cuda-11.4/targets/aarch64-linux/lib:/usr/lib/aarch64-linux-gnu/tegra:/opt/ros/foxy/lib/aarch64-linux-gnu:/opt/ros/foxy/lib)
+for f in /usr/lib/aarch64-linux-gnu/lib{nvinfer,nvinfer_plugin,nvonnxparser,nvparsers}.so.8 /usr/lib/aarch64-linux-gnu/libcudnn*.so.8; do
+  [[ -e "$f" ]] && gpu+=(--mount "type=bind,src=$(readlink -f "$f"),dst=/opt/hostlib/$(basename "$f"),readonly=true"); done
 need_image() { sudo docker image inspect "$1" >/dev/null 2>&1 || { echo "no $1 image: $2" >&2; exit 3; }; }
 
 dockerfile() {   # BuildKit: as is; legacy builder (robot's Docker 24 without buildx): cache mounts stripped
@@ -85,6 +98,14 @@ case "${1:-status}" in
     [[ "$(uname -m)" == aarch64 ]] || { echo "load is for the robot (arm64)" >&2; exit 2; }
     sudo docker load -i "$archive"
     for i in "$slam_image" "$wb_image"; do sudo docker image inspect "$i" --format "$i: {{.Architecture}} {{.Created}}"; done ;;
+  planner-engines)  # TensorRT engines of planner v1 for this Jetson (once per TensorRT version), from cat/wholebody/planner_v1
+    out="${G1_PLANNER_ENGINES:-$runtime/wholebody/planner_engines}"; mkdir -p "$out"
+    trtexec=/usr/src/tensorrt/bin/trtexec; [[ -x "$trtexec" ]] || { echo "no $trtexec (JetPack TensorRT)" >&2; exit 3; }
+    for n in scene vel; do
+      "$trtexec" --onnx="$repo/cat/wholebody/planner_v1/$n.onnx" --saveEngine="$out/${n}_fp16.engine" --fp16 > "$out/$n.log" 2>&1 \
+        || { tail -5 "$out/$n.log"; exit 1; }
+      grep -E "GPU Compute Time: min" "$out/$n.log" | head -1; done
+    echo "engines in $out" ;;
   validate)
     sudo docker run --rm --network none --read-only --cap-drop ALL --tmpfs /tmp:rw,size=256m "${wb_code[@]}" \
       --mount "type=bind,src=$repo/real_robot/wholebody/tests,dst=/opt/wb/tests,readonly=true" \
@@ -135,13 +156,21 @@ case "${1:-status}" in
       read -r -p "Type ACTIVE to continue: " answer; [[ "$answer" == ACTIVE ]] || { echo aborted; exit 1; }
       extra=(--active --start idle)
     fi
-    sudo docker run --detach --name "$wb_name" "${common[@]}" --cpus "${G1_WB_CPUS:-3}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
+    plan=()   # --plan (plan-tracking policies): planner v1 on the GPU = NVIDIA runtime (TensorRT, CUDA) + the engines built here
+    if printf '%s\n' "$@" | grep -qx -- '--plan'; then
+      engines="${G1_PLANNER_ENGINES:-$runtime/wholebody/planner_engines}"
+      [[ -f "$engines/scene_fp16.engine" && -f "$engines/vel_fp16.engine" ]] || {
+        echo "no planner engines in $engines: g1.sh planner-engines" >&2; exit 3; }
+      plan=(--mount "type=bind,src=$engines,dst=/data/planner_engines,readonly=true" -e G1_PLANNER_ENGINES=/data/planner_engines
+            "${gpu[@]}")
+    fi
+    sudo docker run --detach --name "$wb_name" "${common[@]}" "${plan[@]}" --cpus "${G1_WB_CPUS:-3}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
       --memory 3g --shm-size 512m --mount "type=bind,src=$runtime/wholebody/logs,dst=/data/logs" \
       --mount "type=bind,src=$runtime/wholebody/scenes,dst=/data/scenes,readonly=true" -e G1_SCENES_DIR=/data/scenes \
       --mount "type=bind,src=$runtime/slam/maps,dst=/data/maps,readonly=true" "${wb_code[@]}" \
       "$wb_image" run "$@" "${extra[@]}" --log-dir /data/logs >/dev/null
     sleep 3; sudo docker logs "$wb_name" 2>&1 | tail -5 ;;
-  viz)              # Foxglove bridge, writable only for /g1_wb/{operator,scene,obstacle_mode,goal_pose,speed}
+  viz)              # Foxglove bridge, writable only for /g1_wb/{operator,scene,obstacle_mode,goal_pose,speed,obstacles,click_point}
     fg=g1-rr-foxglove
     if [[ "${G1_VIZ:-foxglove}" == foxglove ]]; then   # foxglove_bridge (C++, raw CDR): Foxglove "Foxglove WebSocket" ws://localhost:8765
       if [[ "${2:-start}" == stop ]]; then
@@ -161,7 +190,7 @@ case "${1:-status}" in
           --mount "type=bind,src=$repo/real_robot/demo/bagread.py,dst=/opt/viz/bagread.py,readonly=true" \
           -e CYCLONEDDS_URI=/opt/cyclonedds_viz.xml g1-rr-foxglove:latest >/dev/null
       fi
-      for _ in $(seq 1 20); do ss -lnt | grep -q "127.0.0.1:8765 " && { echo "foxglove_bridge on 127.0.0.1:8765 (tunnel: ssh -L 8765:127.0.0.1:8765; writable: /g1_wb/operator, scene, obstacle_mode, goal_pose, speed)"; exit 0; }; sleep 1; done
+      for _ in $(seq 1 20); do ss -lnt | grep -q "127.0.0.1:8765 " && { echo "foxglove_bridge on 127.0.0.1:8765 (tunnel: ssh -L 8765:127.0.0.1:8765; writable: /g1_wb/operator, scene, obstacle_mode, goal_pose, speed, obstacles, click_point)"; exit 0; }; sleep 1; done
       echo "foxglove_bridge did not start" >&2; sudo docker logs --tail 20 "$fg" >&2; exit 5
     fi
     # G1_VIZ=rosbridge: the old Python rosbridge (CAT viewer image) on 9090
@@ -183,7 +212,7 @@ case "${1:-status}" in
          rosbridge_websocket_launch.xml port:=9090 address:=127.0.0.1 'topics_glob:=\"$viz_topics\"' \
          'services_glob:=\"[/rosapi/*]\"' 'params_glob:=\"[/__disabled__]\"'" >/dev/null
     fi
-    for _ in $(seq 1 20); do ss -lnt | grep -q "127.0.0.1:9090 " && { echo "viewer bridge on 127.0.0.1:9090 (writable: /g1_wb/operator, scene, obstacle_mode, goal_pose, speed)"; exit 0; }; sleep 1; done
+    for _ in $(seq 1 20); do ss -lnt | grep -q "127.0.0.1:9090 " && { echo "viewer bridge on 127.0.0.1:9090 (writable: /g1_wb/operator, scene, obstacle_mode, goal_pose, speed, obstacles, click_point)"; exit 0; }; sleep 1; done
     echo "viewer bridge did not start" >&2; sudo docker logs --tail 20 "$vz" >&2; exit 5 ;;
   demo)             # AR camera + bag of the viewer topics, one take per walk -> runtime/demo/<time>/{ar.mp4,bag}
     dm=g1-rr-demo; mkdir -p "$workspace/runtime/demo"

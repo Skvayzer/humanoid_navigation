@@ -1,0 +1,14 @@
+[
+  {
+    "id": "g1.g1-demo",
+    "name": "g1-demo",
+    "qualifiedName": "g1-demo",
+    "displayName": "G1 demo",
+    "description": "G1 whole-body executor: modes, goal, typed obstacles by x/y/yaw, ESDF slice height, planner state",
+    "publisher": "g1",
+    "version": "1.0.0",
+    "license": "UNLICENSED",
+    "homepage": "",
+    "keywords": ["g1"]
+  }
+]

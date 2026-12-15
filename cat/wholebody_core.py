@@ -286,6 +286,10 @@ class ObservationBuilder:
         self.arrived = False
         self.frequency = float(np.mean(contract['frequency_range']) if frequency is None else frequency)
         self.dt = contract['control_dt']
+        # Plan-tracking policies (contract 'tracker', e.g. COMBO_FIX): 41 reference inputs after the 226. tracker is a
+        # plan_tracker.PlanTracker set by the caller; None (or no plan yet) gives valid = 0, the reactive mode.
+        self.tracker = None
+        self.reference = int((contract.get('tracker') or {}).get('features', 0))
         elbow = [n for n in contract['feature_names'] if n.startswith('pf.elbows.')]
         self.elbow_df = np.asarray(contract['elbow_df_index'])
         if len(elbow) != 14:
@@ -337,6 +341,10 @@ class ObservationBuilder:
         positions = self.kin.world_sites(q, base_pos, base_quat) if sites is None else np.asarray(sites, float)
         gf, bf, sdf = self._site_fields(fields, positions)
         command = command_from_fields(gf[1], gf[COMMAND_SITES], bf[COMMAND_SITES], speed=self.speed)
+        if self.tracker is not None and self.tracker.valid:
+            # task._track_command: with a reference, the move flag is the plan's (it moves and its 0.3 s point is
+            # ahead); the velocity the policy sees stays the operator command from the delayed fields (field worlds)
+            command = command.copy(); command[0] = .75*float(self.tracker.go(base_pos[:2]))
         if self.speed is not None and self.arrived:
             command = np.zeros(4)
         if self.speed is not None and self.last_command[0] == 0 and command[0] > .5:
@@ -386,7 +394,12 @@ class ObservationBuilder:
         current = np.concatenate((self.sdf_delay[5:7], elbows[self.elbow_df]))
         rate = np.zeros(4) if self.step == 0 else np.clip((current-self.sdf_prev)/self.dt, -3., 3.)
         self.sdf_prev = current
-        obs = np.nan_to_num(np.concatenate((common, packed, elbows, rate))).astype(np.float32)
+        parts = [common, packed, elbows, rate]
+        if self.reference:
+            # tracking.features from the held pose and the current heading frame (task._observe); not nan_to_num'd
+            parts.append(self.tracker.features(self.odom_pos[:2], self.navi) if self.tracker is not None
+                         else np.zeros(self.reference, np.float32))
+        obs = np.nan_to_num(np.concatenate(parts)).astype(np.float32)
         if obs.shape != (self.c['obs_dim'],):
             raise ValueError("observation size changed")
         return obs

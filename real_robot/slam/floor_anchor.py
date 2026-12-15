@@ -16,6 +16,7 @@ map -> slam_map = T_map_ci · (slam_map -> camera_init)⁻¹ (TF at that moment:
 """
 import json
 import math
+import os
 import sys
 import time
 
@@ -100,23 +101,39 @@ def main():
     from tf2_ros import Buffer, TransformListener
     tf_buffer = Buffer(); TransformListener(tf_buffer, node)
     imu, clouds, odom = [], [], [None]
-    node.create_subscription(Imu, '/utlidar/imu_livox_mid360', lambda m: imu.append(([m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z],
-                                                                    [m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z])),
+    # run_slam.sh detects the source: vendor /utlidar (PointCloud2) or livox_ros_driver2 /livox (CustomMsg; IMU in g,
+    # fine here: only the direction of gravity is used).
+    livox = os.environ.get('G1_LIDAR_SOURCE', '').startswith('livox')   # livox or livox-own
+    node.create_subscription(Imu, '/livox/imu' if livox else '/utlidar/imu_livox_mid360',
+                             lambda m: imu.append(([m.linear_acceleration.x, m.linear_acceleration.y, m.linear_acceleration.z],
+                                                   [m.angular_velocity.x, m.angular_velocity.y, m.angular_velocity.z])),
                              qos_profile_sensor_data)
-    node.create_subscription(PointCloud2, '/utlidar/cloud_livox_mid360', lambda m: clouds.append(cloud_xyz(m)) if len(clouds) < 20 else None,
-                             qos_profile_sensor_data)
+    clouds_ci = []
+    if livox:
+        # not the CustomMsg itself: rclpy builds a Python object per point (20k per scan), and the spin loop then
+        # dropped ~96 % of the 200 Hz IMU. FAST-LIO's registered scan (camera_init) is parsed with numpy and taken back
+        # to the native LiDAR axes with the odometry pose below (the robot stands still).
+        node.create_subscription(PointCloud2, '/g1_slam/cloud_registered',
+                                 lambda m: clouds_ci.append(cloud_xyz(m)) if len(clouds_ci) < 20 else None,
+                                 qos_profile_sensor_data)
+    else:
+        node.create_subscription(PointCloud2, '/utlidar/cloud_livox_mid360', lambda m: clouds.append(cloud_xyz(m)) if len(clouds) < 20 else None,
+                                 qos_profile_sensor_data)
     node.create_subscription(Odometry, '/g1_slam/odometry', lambda m: odom.__setitem__(0, pose_to_matrix(m.pose.pose.position, m.pose.pose.orientation)), 10)
     log.info('measuring the floor frame: keep the robot STILL ...')
     t_map_ci = None
     while rclpy.ok() and t_map_ci is None:
         rclpy.spin_once(node, timeout_sec=0.1)
+        if livox and not clouds and len(clouds_ci) >= 20 and odom[0] is not None:
+            r, t = odom[0][:3, :3], odom[0][:3, 3]          # camera_init <- body (IMU); p_body = p_lidar + T_EXT
+            clouds = [(c - t) @ r - T_EXT for c in clouds_ci]
         if len(imu) >= 600 and len(clouds) >= 20 and odom[0] is not None:
             try:
                 acc = np.array([x[0] for x in imu[-600:]]); gyro = np.array([x[1] for x in imu[-600:]])
                 t_map_body, info = anchor_from_samples(acc, gyro, clouds)
                 t_map_ci = t_map_body @ inverse(odom[0])
             except ValueError as exc:
-                log.warn('retrying: %s' % exc); imu.clear(); clouds.clear()
+                log.warn('retrying: %s' % exc); imu.clear(); clouds.clear(); clouds_ci.clear()
     if t_map_ci is None:
         return
     from rclpy.time import Time

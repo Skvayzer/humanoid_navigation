@@ -1,6 +1,6 @@
 # g1.sh viz: the ONLY path between the robot (domain 0) and foxglove_bridge (domain 7, loopback).
 # Down (0 -> 7): the viewer topics; the heavy ones only once the viewer subscribes to them (wait_for_subscription).
-# Up (7 -> 0): the five executor operator inputs and /initialpose (the relocalization hint: the 3D panel's pose
+# Up (7 -> 0): the executor's operator inputs (operator, scene, obstacle_mode, speed, goal_pose, obstacles, click_point) and /initialpose (the relocalization hint: the 3D panel's pose
 # estimate, relayed to FAST-LIO by slam/floor_anchor.py), nothing else -- the viewer can never publish /lowcmd or any
 # other robot topic (foxglove_bridge 3.6.3 ignores its own client_topic_whitelist).
 # Not here: /g1_wb/virtual_scene (MarkerArray changed between Foxy and Humble) -> foxglove/marker_relay.py.
@@ -75,4 +75,10 @@ topics:
     reversed: true
   /initialpose:
     type: geometry_msgs/msg/PoseWithCovarianceStamped
+    reversed: true
+  /g1_wb/obstacles:
+    type: std_msgs/msg/String
+    reversed: true
+  /g1_wb/click_point:
+    type: geometry_msgs/msg/PointStamped
     reversed: true

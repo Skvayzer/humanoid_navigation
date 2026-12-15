@@ -87,6 +87,8 @@ class Config:
     release_radius_m: float = 0.45          # ... and walk again only once farther than this (hysteresis)
     goal_fence_margin_m: float = 0.3        # an operator goal must lie this far inside the geofence
     hold_goal_tolerance_m: float = 0.5      # 'balance' starts the policy only on hold fields solved this close to here
+    plan_latency_s: float = 0.08            # plan-tracking policies: expected planner answer time (continuation start)
+    plan_stale_s: float = 1.3               # drop the reference (reactive mode) when the plan or a request is this old
     limits: Limits = field(default_factory=Limits)
 
 
@@ -95,12 +97,24 @@ class Fault(Exception):
 
 
 class Executor:
-    def __init__(self, contract, kinematics, infer: Callable, planner, fields_source, config=None, clock=time.monotonic):
+    def __init__(self, contract, kinematics, infer: Callable, planner, fields_source, config=None, clock=time.monotonic,
+                 plans=None):
         self.c, self.kin, self.infer, self.planner, self.fields_source = contract, kinematics, infer, planner, fields_source
         self.cfg = config or Config()
         self.clock = clock
         self.chain = PelvisChain(kinematics, self.cfg.mount)
         self.builder = ObservationBuilder(contract, kinematics, speed=self.cfg.speed)
+        # plan-tracking policies: plans = a planner source (request(req, fields) / poll()); None = reactive mode (the
+        # 41 reference inputs stay 0, as training's 'none' source)
+        self.plans, self.tracker = plans, None
+        if plans is not None:
+            if not contract.get('tracker'):
+                raise ValueError('a planner source needs a plan-tracking policy (contract tracker)')
+            from plan_tracker import PlanTracker
+            self.tracker = PlanTracker(contract['nominal'][12:], stale_s=self.cfg.plan_stale_s,
+                                       expected_latency_s=self.cfg.plan_latency_s)
+            self.builder.tracker = self.tracker
+        self.plan_active = False; self.plan_fields = None; self.plan_seq = 0; self.pelvis_hist = []   # plan_fields: goal of the path's fields
         self.damp_kd = np.asarray(self.cfg.damp_kd if self.cfg.damp_kd is not None else 2 * contract['kd'], float)
         self.mode = IDLE
         self.reason = 'start'
@@ -371,7 +385,8 @@ class Executor:
                 self.fields = grid; self.obstacles_time = now
             if self.prefetched is not None and self.prefetched[0] is src:
                 self.prefetched = (grid,) + tuple(self.prefetched[1:])
-        fs.hold([self.fields, self.prefetched[0] if self.prefetched is not None else None])
+        fs.hold([self.fields, self.prefetched[0] if self.prefetched is not None else None,
+                 getattr(self.plans, 'holding', None)])         # the planner process reads that slot
         fs.refresh(self.fields, now)
 
     def _advance(self, now):
@@ -569,14 +584,18 @@ class Executor:
                 self.last['policy_wait'] = 'fields of the hold point'
                 return self._stand(s, 1.)               # never start on another goal's fields: the policy would walk
             obs = self.builder.reset(s.q, pos, quat, self.fields, dq=s.dq, gyro=s.gyro, pelvis_rotation=rot)
-            self.builder_ready = True; self.upper_state = None
+            self.builder_ready = True; self.upper_state = None; self.plan_active = False; self.pelvis_hist = []
+            self._plan(now, s, pos, quat)
         else:
             if self.cfg.speed is not None:
                 self.builder.arrived = self._arrived(pos)
+            self._plan(now, s, pos, quat)
             obs = self.builder.observe(s.q, s.dq, s.gyro, pos, quat, self.fields, pelvis_rotation=rot)
         action = np.asarray(self.infer(obs), float)
         if action.shape != (NUM_BODY,) or not np.isfinite(action).all():
             raise Fault('invalid policy output')
+        if self.mode == SHADOW and self.reason.startswith('shadow paused'):
+            self.reason = 'shadow'                      # recovered: a full policy step ran again
         policy_targets = self.builder.act(action)
         targets = self._filter_upper(policy_targets)
         ff = np.zeros(NUM_BODY)
@@ -586,6 +605,54 @@ class Executor:
                          goal=np.asarray(self.planner.goal, float).copy())
         return LowCmd.body(s.mode_machine, targets, self.c['kp'] * self.cfg.kp_scale, self.c['kd'], tau=ff)
 
+
+    def _plan(self, now, s, pos, quat):
+        """Plan reference (training order: tracker step, re-anchor, replan; then the observation). Active while walking
+        to a goal; in hold / stop / arrival the reference is dropped and the policy stands in its reactive mode."""
+        tr = self.tracker
+        if tr is None:
+            return
+        from plan_tracker import field_direction
+        pos = np.asarray(pos, float)
+        self.pelvis_hist.append((now, pos.copy()))
+        while len(self.pelvis_hist) > 2 and self.pelvis_hist[0][0] < now - 0.2:
+            self.pelvis_hist.pop(0)
+        direction = field_direction(self.fields)
+        active = self.planner.hold_xy is None and not self.builder.arrived and self.cfg.speed is not None
+        if not active:
+            if self.plan_active:
+                tr.reset(pos[:2], None); self.plan_active = False
+            self.last['plan'] = dict(valid=False, active=False, plans=tr.plans, drops=tr.drops)
+            return
+        if not self.plan_active:
+            tr.reset(pos[:2], direction, self.cfg.speed); self.plan_active = True
+            self.plan_fields = None if self.field_goal is None else np.asarray(self.field_goal, float)[:2]
+        else:
+            tr.step(pos[:2], self.c['control_dt'], direction, self.cfg.speed)
+        got = self.plans.poll()
+        if got is not None and tr.pending is not None and got.get('id') == tr.pending.get('id'):
+            tr.take(now, got)
+            self.last['plan_result'] = got
+        if tr.lost:
+            tr.cancel()
+        if tr.pending is not None and now - tr.pending['time'] > self.cfg.plan_stale_s:
+            tr.cancel(); tr.drops += 1                  # the planner never answered: ask again
+        if tr.due():
+            goal = None if self.field_goal is None else np.asarray(self.field_goal, float)[:2]
+            if goal is not None and (self.plan_fields is None or np.linalg.norm(goal - self.plan_fields) > .05):
+                # fields toward another goal (waypoint switch, operator click): the route follows the new guidance.
+                # Lidar refreshes of the same goal keep the path (training's field is static; the planner's grid
+                # carries the obstacles)
+                tr.rebuild_path(pos[:2], direction); self.plan_fields = goal
+            (t0, p0), (t1, p1) = self.pelvis_hist[0], self.pelvis_hist[-1]
+            velocity = (p1 - p0)/(t1 - t0) if t1 - t0 > 0.05 else np.zeros(3)
+            qpos = np.concatenate((pos, quat, s.q)); qvel = np.concatenate((velocity, s.gyro, s.dq))
+            req = tr.request(now, qpos, qvel)
+            self.plan_seq += 1; req['id'] = self.plan_seq
+            if not self.plans.request(req, self.fields):
+                tr.cancel()
+        self.last['plan'] = dict(valid=tr.valid, active=True, plan_t=tr.plan_t, plans=tr.plans, drops=tr.drops,
+                                 go=tr.go(pos[:2]), speed=tr.speed, pending=tr.pending is not None)
 
     def _set_joy(self, on):
         """Joystick mode on/off; while on, the field source may solve several goals at once (fast goal updates)."""

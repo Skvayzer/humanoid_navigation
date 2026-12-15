@@ -67,6 +67,51 @@ class DelayedFields:
         return fields, goal
 
 
+class DelayedPlans:
+    """Planner source with the planner process' answer time on the simulated clock (as DelayedFields): request()
+    queues, service() plans outside the timed control step (flow_plan.FlowPlan on this machine's CPU), poll() delivers
+    the answer latency_s after the request."""
+
+    def __init__(self, flowplan, latency_s, clock):
+        self.fp, self.latency, self.clock = flowplan, latency_s, clock
+        self.queued, self.ready = [], []; self.log = []
+
+    def request(self, req, fields):
+        if self.queued or self.ready:
+            return False
+        self.queued.append((self.clock(), req, fields)); return True
+
+    def service(self):
+        from flow_plan import scene_grid, heading_of
+        for t, req, fields in self.queued:
+            q = req['qpos']
+            grid = scene_grid(fields, q[:2], float(heading_of(q[3:7])))
+            res = self.fp.plan(q, req['qvel'], grid, req['goal_xy'], req['goal_yaw'], req['route_speed'],
+                               prev_xy=req['prev_xy'], prev_yaw=req['prev_yaw'])
+            res['id'] = req['id']
+            self.ready.append((t + self.latency, res))
+            self.log.append(dict(t=round(t, 2), clear=round(float(res['clear'][res['best']]), 3), best=res['best'],
+                                 cont=req['continuing'], speed=round(req['route_speed'], 2),
+                                 goal=np.round(req['goal_xy'], 2).tolist(), start=np.round(q[:2], 2).tolist()))
+        self.queued = []
+
+    def poll(self):
+        due = [r for r in self.ready if self.clock() >= r[0]]
+        if not due:
+            return None
+        self.ready = [r for r in self.ready if self.clock() < r[0]]
+        return due[-1][1]
+
+
+def make_plans(contract, clock, latency_s, seed=0):
+    from flow_plan import FlowPlan
+    cfg = contract['tracker']['environment_config']['planner']
+    fp = FlowPlan(WHOLEBODY / 'planner_v1', samples=cfg['samples'], steps=cfg['steps'], guidance=cfg['guidance'],
+                  horizon=cfg['horizon'], interval=cfg['interval'], clear_cap=cfg['clear_cap'],
+                  side_penalty=cfg['side_penalty'], switch_penalty=cfg['switch_penalty'], seed=seed, threads=2)
+    return DelayedPlans(fp, latency_s, clock)
+
+
 def policy_folder(policy):
     """A POLICIES name, a folder under cat/wholebody/ (the shipped variants) or a path."""
     if policy in POLICIES:
@@ -90,7 +135,7 @@ def run(scene='sidegap_corridor_048', policy='robust_delay_v1_u150', anchor=(1.0
         procedure='gantry', pose_hz=10., pose_latency_s=0.06, pose_noise=0.01, action_latency_s=0.010,
         field_latency_s=2.5, field_period_s=1.0, motor_kp_scale=0.9, true_mount='unitree_urdf', exec_mount='unitree_urdf',
         events=(), seed=0, video=None, assets=None, fence_margin=1.0, physical=False, imu_heading=True, upper_filter=None, upper_alpha=0.5, upper_cutoff_hz=6.0, upper_rate=0.5, field_workers=1, stop_at_goal=True, record=None, goal_seed=None,
-        speed=None):
+        speed=None, plan=False, plan_latency_s=0.08, ignore_overrun=False):
     policy_dir = policy_folder(policy)
     contract = load_contract(policy_dir / 'policy_contract.json'); kin = FastKinematics(contract)   # the policy's own runtime contract
     if (contract.get('command') or {}).get('rule') == 'operator_speed' and speed is None:
@@ -105,7 +150,10 @@ def run(scene='sidegap_corridor_048', policy='robust_delay_v1_u150', anchor=(1.0
     fence = (min(xs) - fence_margin, max(xs) + fence_margin, min(ys) - fence_margin, max(ys) + fence_margin)
     cfg = rn.Config(mount=exec_mount, allow_active=True, geofence=fence, imu_heading=imu_heading, upper_filter=upper_filter, speed=speed,
                     upper_alpha=upper_alpha, upper_cutoff_hz=upper_cutoff_hz, upper_rate=upper_rate)
-    ex = rn.Executor(contract, kin, make_session(policy_dir), planner, fields, cfg, clock=clock)
+    plans = make_plans(contract, clock, plan_latency_s, seed) if plan else None
+    if ignore_overrun:      # batch runs on a loaded machine: wall-clock step time says nothing there (still reported)
+        cfg.limits.step_hard_limit_s = float('inf'); cfg.limits.step_budget_violations = 10**9
+    ex = rn.Executor(contract, kin, make_session(policy_dir), planner, fields, cfg, clock=clock, plans=plans)
     hang = None
     if procedure == 'gantry':
         x, y = scene_obj.start
@@ -162,6 +210,8 @@ def run(scene='sidegap_corridor_048', policy='robust_delay_v1_u150', anchor=(1.0
             last_mode = ex.mode
         cmd = ex.step(now)
         fields.service()
+        if plans is not None:
+            plans.service()
         log['max_step_ms'] = max(log['max_step_ms'], 1e3 * ex.last['step_s'])
         if cmd is not None:
             robot.send(cmd, apply_at=robot.time + action_latency_s)
@@ -178,6 +228,9 @@ def run(scene='sidegap_corridor_048', policy='robust_delay_v1_u150', anchor=(1.0
         if k % 5 == 0:
             log.setdefault('track', []).append((round(now, 2), float(pos[0]), float(pos[1]),
                                                 int(ex.builder.stop) if ex.builder_ready else -1))
+        if ex.mode == rn.POLICY and 'plan' in ex.last:
+            log['plan_valid_steps'] = log.get('plan_valid_steps', 0) + int(bool(ex.last['plan'].get('valid')))
+            log['policy_steps'] = log.get('policy_steps', 0) + 1
         log['min_z'] = min(log['min_z'], float(pos[2]))
         if ex.mode == rn.POLICY:
             sites = kin.world_sites(robot.data.qpos[7:].copy(), pos, quat)
@@ -210,6 +263,10 @@ def run(scene='sidegap_corridor_048', policy='robust_delay_v1_u150', anchor=(1.0
                   hold_drift_m=round(log.get('hold_drift', 0.), 3),
                   policy_wait_s=round(log.get('wait_steps', 0) * contract['control_dt'], 2),
                   transitions=log['transitions'], track=log.get('track', []),
+                  plan=None if plans is None else dict(replans=len(plans.log), taken=ex.tracker.plans, drops=ex.tracker.drops,
+                                                       valid_share=round(log.get('plan_valid_steps', 0)/max(log.get('policy_steps', 1), 1), 3),
+                                                       min_clear=min([x['clear'] for x in plans.log], default=None),
+                                                       sideways=sum(x['best'] >= 2 for x in plans.log), log=plans.log),
                   settings=dict(pose_hz=pose_hz, pose_latency_s=pose_latency_s, pose_noise=pose_noise, action_latency_s=action_latency_s,
                                 field_latency_s=field_latency_s, motor_kp_scale=motor_kp_scale, true_mount=true_mount,
                                 exec_mount=exec_mount, anchor=list(anchor), seed=seed))
@@ -231,6 +288,9 @@ def main():
     p.add_argument('--true-mount', default='unitree_urdf'); p.add_argument('--exec-mount', default='unitree_urdf')
     p.add_argument('--physical', action='store_true'); p.add_argument('--video'); p.add_argument('--assets'); p.add_argument('--out')
     p.add_argument('--speed', type=float, help='operator speed (m/s), for policies trained with one')
+    p.add_argument('--plan', action='store_true', help='plan-tracking policies: planner v1 in the loop (else reactive mode)')
+    p.add_argument('--plan-latency', type=float, default=0.08)
+    p.add_argument('--ignore-overrun', action='store_true', help='no DAMP on slow control steps (batch runs on a busy machine)')
     p.add_argument('--goal-seed', choices=('ball', 'column'), help='default: the policy contract\'s')
     p.add_argument('--upper-filter', choices=('none', 'avg2', 'avg3', 'avg4', 'median3', 'ema', 'butter2', 'rate'), help='default: the policy contract\'s')
     a = p.parse_args()
@@ -238,7 +298,7 @@ def main():
     r = run(a.scene, a.policy, tuple(a.anchor), a.seconds, a.procedure, a.pose_hz, a.pose_latency, a.pose_noise,
             a.action_latency, a.field_latency, motor_kp_scale=a.motor_kp_scale, true_mount=a.true_mount,
             exec_mount=a.exec_mount, seed=a.seed, video=a.video, assets=a.assets, physical=a.physical, speed=a.speed,
-            goal_seed=a.goal_seed, upper_filter=a.upper_filter)
+            goal_seed=a.goal_seed, upper_filter=a.upper_filter, plan=a.plan, plan_latency_s=a.plan_latency, ignore_overrun=a.ignore_overrun)
     r['wall_s'] = round(time.time() - t, 1)
     text = json.dumps(r, indent=1)
     if a.out:

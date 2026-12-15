@@ -23,7 +23,7 @@ RUN if [ "$(uname -m)" = aarch64 ]; then \
       cp /tmp/unitree_cyclone/librmw_cyclonedds_cpp.so /opt/ros/foxy/lib/librmw_cyclonedds_cpp.so && \
       ln -sf libddsc.so /usr/local/lib/libddsc.so.0 && ldconfig; fi; rm -rf /tmp/unitree_cyclone
 COPY --from=builder /ws/install /opt/wb/messages
-COPY cat/state_core.py cat/perception_core.py cat/wholebody_core.py cat/wholebody_fields.py cat/wholebody_sim.py /opt/wb/cat/
+COPY cat/state_core.py cat/perception_core.py cat/wholebody_core.py cat/wholebody_fields.py cat/wholebody_sim.py cat/plan_tracker.py cat/flow_plan.py cat/trt_nets.py /opt/wb/cat/
 COPY cat/wholebody /opt/wb/cat/wholebody
 COPY cat/tests/test_wholebody.py cat/tests/wholebody_reference.npz cat/tests/operator_command_reference.npz /opt/wb/cat/tests/
 COPY real_robot/wholebody/g1_wholebody /opt/wb/g1_wholebody

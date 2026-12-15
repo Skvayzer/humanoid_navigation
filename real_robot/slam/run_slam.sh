@@ -25,13 +25,57 @@ trap cleanup INT TERM EXIT
 if ros2 node list --no-daemon 2>/dev/null | grep -Eq '^/g1_slam/|/g1_sensor_restamp$'; then
   echo "refusing to start: another g1_slam / restamp node is running" >&2; exit 6
 fi
-for _ in $(seq 1 20); do
-  [[ "$(ros2 topic type /utlidar/cloud_livox_mid360 2>/dev/null)" == sensor_msgs/msg/PointCloud2 ]] && break; sleep 1
-done
-[[ "$(ros2 topic type /utlidar/imu_livox_mid360 2>/dev/null)" == sensor_msgs/msg/Imu ]] || { echo "vendor LiDAR/IMU topics not visible" >&2; exit 7; }
+# LiDAR source, detected:
+#   'vendor'      the G1 main board's PointCloud2 + IMU on /utlidar (Mid-360 wired to the board: our first G1)
+#   'livox'       another livox_ros_driver2 already publishing CustomMsg + IMU on /livox (e.g. a system service)
+#   'livox-own'   neither visible within 5 s: start our own driver (this image) with config/livox_mid360.json (no
+#                 extrinsic: native axes) for a Mid-360 that streams to this computer. It publishes PointCloud2, not
+#                 CustomMsg: Foxy's rmw_cyclonedds serializes CustomMsg point by point (CustomPoint is padded, so not
+#                 one memcpy) and that took ~0.8 core in the driver alone; PointCloud2 is one byte array.
+# FAST_LIO_G1 reads all of them directly (no converter); see src/fast_lio/config/mid360.yaml.
+export G1_LIDAR_SOURCE=
+lidar_visible() {
+  if [[ "$(ros2 topic type /utlidar/cloud_livox_mid360 2>/dev/null)" == sensor_msgs/msg/PointCloud2 ]]; then G1_LIDAR_SOURCE=vendor; return 0; fi
+  case "$(ros2 topic type /livox/lidar 2>/dev/null)" in
+    livox_ros_driver2/msg/CustomMsg) G1_LIDAR_SOURCE=livox; return 0 ;;
+    sensor_msgs/msg/PointCloud2) G1_LIDAR_SOURCE=livox-pc2; return 0 ;;
+  esac
+  return 1
+}
+for _ in $(seq 1 5); do lidar_visible && break; sleep 1; done
+if [[ -z "$G1_LIDAR_SOURCE" && "${G1_LIVOX_DRIVER:-auto}" != off ]]; then
+  : > /data/logs/livox_driver.log
+  (cd /tmp && exec "$(ros2 pkg prefix livox_ros_driver2)/lib/livox_ros_driver2/livox_ros_driver2_node" --ros-args \
+     -r __node:=livox_driver -p xfer_format:=0 -p multi_topic:=0 -p data_src:=0 -p publish_freq:=10.0 \
+     -p output_data_type:=0 -p frame_id:=livox_frame -p "user_config_path:=$cfg/livox_mid360.json" \
+     -p cmdline_input_bd_code:=livox0000000001) >> /data/logs/livox_driver.log 2>&1 &
+  pids+=($!)
+  for _ in $(seq 1 20); do lidar_visible && break; sleep 1; done
+  [[ "$G1_LIDAR_SOURCE" == livox-pc2 ]] && G1_LIDAR_SOURCE=livox-own
+fi
+case "$G1_LIDAR_SOURCE" in
+  vendor) imu_topic=/utlidar/imu_livox_mid360 ;;
+  livox|livox-pc2|livox-own) imu_topic=/livox/imu ;;
+  *) echo "no LiDAR topics visible (/utlidar/cloud_livox_mid360 PointCloud2 or /livox/lidar CustomMsg); driver log: /data/logs/livox_driver.log" >&2; exit 7 ;;
+esac
+[[ "$(ros2 topic type $imu_topic 2>/dev/null)" == sensor_msgs/msg/Imu ]] || { echo "LiDAR IMU $imu_topic not visible" >&2; exit 7; }
+echo "LiDAR source: $G1_LIDAR_SOURCE"
 
 lio=(--ros-args -r __node:=fast_lio -r __ns:=/g1_slam --params-file "$cfg/fastlio_g1.yaml" -r tf:=/tf -r tf_static:=/tf_static
      -r /trajectory:=/g1_slam/path)
+if [[ "$G1_LIDAR_SOURCE" == livox* ]]; then
+  # livox_ros_driver2 stamps the IMU with the sensor's clock (no host-time bursts): no restamp, as in mid360.yaml.
+  # The driver applies its config's extrinsic to the points only, not to the IMU. Our own driver: none (native axes,
+  # lidar -> IMU = identity). An external one: on the G1 with Dex3 (192.168.50.179) its MID360_config.json has roll
+  # 180 deg, so points arrive as Rx(180) * native: lidar -> IMU = diag(1, -1, -1), same offset.
+  # G1_LIVOX_EXTRINSIC_R overrides it (row-major 3x3, floats).
+  if [[ "$G1_LIDAR_SOURCE" == livox-own ]]; then rot=1.,0.,0.,0.,1.,0.,0.,0.,1.; else rot=1.,0.,0.,0.,-1.,0.,0.,0.,-1.; fi
+  lio+=(-p common.lid_topic:=/livox/lidar -p common.imu_topic:=/livox/imu -p imu_restamp.enable:=false
+        -p "mapping.extrinsic_R:=[${G1_LIVOX_EXTRINSIC_R:-$rot}]")
+  if [[ "$G1_LIDAR_SOURCE" == livox ]]; then lio+=(-p preprocess.lidar_type:=1)
+  else lio+=(-p preprocess.lidar_type:=2 -p preprocess.time_field:=timestamp -p preprocess.timestamp_unit:=3
+             -p preprocess.time_absolute:=true); fi       # livox_ros_driver2 PointCloud2 (PointXYZRTLT)
+fi
 case "$mode" in
   mapping)
     [[ "$name" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "mapping needs a simple map name" >&2; exit 2; }

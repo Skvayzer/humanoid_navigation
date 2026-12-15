@@ -5,9 +5,9 @@ visualization_msgs/Marker grew fields in Humble (texture_resource, texture, uv_c
 Foxy bytes cannot be passed through as a Humble MarkerArray: Foxglove (given Humble's schema by foxglove_bridge) reads
 past their end ("Offset is outside the bounds of the DataView"). This node takes the robot's MarkerArray topics as raw
 Foxy CDR in domain 0, decodes them with the Foxy layout (demo/bagread.py, the same reader the take renderer uses) and
-republishes real Humble messages in the viewer's domain 7 (latched, as the executor publishes them).
+republishes real Humble messages in the viewer's domain 7 (latched, as the executor publishes them; /g1_wb/plan streamed).
 
-  marker_relay.py /g1_wb/virtual_scene [...]
+  marker_relay.py /g1_wb/virtual_scene /g1_wb/plan [...]
 """
 import sys
 
@@ -24,6 +24,10 @@ from bagread import Cdr
 ROBOT_DOMAIN, VIEWER_DOMAIN = 0, 7
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST)
+# streamed (not latched) at the executor: a TRANSIENT_LOCAL subscription would not match its volatile publisher
+STREAMED = {'/g1_wb/plan', '/g1_wb/robot'}
+VOLATILE = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE,
+                      history=HistoryPolicy.KEEP_LAST)
 
 
 def foxy_markers(raw):
@@ -56,14 +60,15 @@ def main():
     pub_node = rclpy.create_node('marker_relay_out', context=viewer)
     log = sub_node.get_logger()
     for t in topics:
-        pub = pub_node.create_publisher(MarkerArray, t, LATCHED)
+        qos = VOLATILE if t in STREAMED else LATCHED
+        pub = pub_node.create_publisher(MarkerArray, t, qos)
 
         def relay(raw, pub=pub, t=t):
             try:
                 pub.publish(foxy_markers(raw))
             except Exception as exc:  # a malformed message must not stop the relay
                 log.warn('%s: %r' % (t, exc))
-        sub_node.create_subscription(MarkerArray, t, relay, LATCHED, raw=True)
+        sub_node.create_subscription(MarkerArray, t, relay, qos, raw=True)
     log.info('relaying %s (Foxy MarkerArray, domain %d) -> domain %d' % (', '.join(topics), ROBOT_DOMAIN, VIEWER_DOMAIN))
     ex = SingleThreadedExecutor(context=robot); ex.add_node(sub_node)
     try:

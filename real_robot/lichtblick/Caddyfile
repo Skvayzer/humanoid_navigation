@@ -1,0 +1,12 @@
+# Lichtblick's static site for the G1 viewer (run.sh). The bare address opens already connected to foxglove_bridge
+# (the robot's, through the SSH tunnel on this machine's 8765) and with our layout, re-installed on every open
+# (layoutUrl): nothing to import, no stale copy of an older layout in the browser.
+:{$G1_LICHTBLICK_PORT:8090} {
+	root * /src
+	@bare {
+		path /
+		expression {query} == ""
+	}
+	redir @bare /?ds=foxglove-websocket&ds.url=ws://{host}:{$G1_FOXGLOVE_PORT:8765}&layoutUrl=http://{hostport}/g1.json 302
+	file_server
+}

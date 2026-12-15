@@ -7,9 +7,12 @@ Inputs   /lowstate (unitree_hg/LowState, raw CDR), /g1_slam/odometry (camera_ini
          /g1_wb/operator (std_msgs/String: shadow | stand | balance | go | stop | damp | reset | idle),
          /g1_wb/scene (String: a scene name, laid out in front of the robot where it stands now),
          /g1_wb/obstacle_mode (String: virtual | real | both), /g1_wb/goal_pose (PoseStamped, any TF frame: a viewer click),
+         /g1_wb/obstacles (String, JSON: add / update / remove / clear / select a typed obstacle, see obstacles.py),
+         /g1_wb/click_point (PointStamped: the viewer's "publish point", shown as the placement cursor),
          /g1_slam/obstacles (PointCloud2, camera_init: the real obstacles for 'real' / 'both')
 Outputs  /lowcmd (unitree_hg/LowCmd) ONLY in STAND_UP/STAND/POLICY/DAMP and only with --active;
-         /g1_wb/status (JSON), /g1_wb/virtual_scene, /g1_wb/sdf_slice, /g1_wb/pelvis, /g1_wb/goal for Foxglove
+         /g1_wb/status (JSON), /g1_wb/virtual_scene, /g1_wb/sdf_slice, /g1_wb/pelvis, /g1_wb/goal, /g1_wb/robot (the G1
+         model: mesh markers posed by the executor's FK) for the viewer
 Without --active the node can never publish /lowcmd (the publisher is not even created).
 """
 import argparse
@@ -29,6 +32,7 @@ from wholebody_core import WHOLEBODY, load_contract, quat_matrix
 from . import runner as rn
 from .esdf_layers import body_capsules
 from .fields import FieldPlanner, FieldWorker, VirtualScene, GOAL_Z, OBSTACLE_MODES, available_scenes
+from .obstacles import ObstacleSet, catalog, items_from_boxes, scene_spec
 from .frames import PelvisChain, heading, matrix_quat, transform
 from .kinematics import FastKinematics
 from .lowlevel import decode_lowstate, NUM_MOTORS
@@ -38,11 +42,14 @@ POLICIES = {'u596': WHOLEBODY, 'robust_delay_v1_u150': WHOLEBODY / 'robust_delay
 HAND_POLICIES = ('stationary_hands_S2far_u200', 'stationary_hands_S2far2_u330', 'stationary_hands_T2_u410', 'stationary_hands_E2_u300',
                  'stationary_hands_V7_u100', 'dynamic_V7r_u400')
 POLICIES.update({name: WHOLEBODY / name for name in HAND_POLICIES})
+# Plan-tracking policies (2026-12-15, COMBO_FIX: V7r + 41 plan reference inputs; --plan runs planner v1 with it)
+PLAN_POLICIES = ('combo_fix_seed0_u150', 'combo_fix_seed1_u150', 'combo_fix_seed2_u150')
+POLICIES.update({name: WHOLEBODY / name for name in PLAN_POLICIES})
 
 
 def parse(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--policy', default='robust_delay_v1_u150', help='u596 | robust_delay_v1_u150 | ' + ' | '.join(HAND_POLICIES) + ' | <dir with policy.onnx + policy_contract.json>')
+    p.add_argument('--policy', default='robust_delay_v1_u150', help='u596 | robust_delay_v1_u150 | ' + ' | '.join(HAND_POLICIES + PLAN_POLICIES) + ' | <dir with policy.onnx + policy_contract.json>')
     p.add_argument('--scene', required=True, help='cat/wholebody/scenes/<name> or a scene JSON file')
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument('--anchor', nargs=3, type=float, metavar=('X', 'Y', 'YAW'), help='scene start pose in the map')
@@ -52,6 +59,8 @@ def parse(argv=None):
     p.add_argument('--geofence-from-scene', type=float, metavar='MARGIN',
                    help='geofence = scene bounding box + MARGIN (only if that floor is really free)')
     p.add_argument('--mount', default='unitree_urdf', choices=('unitree_urdf', 'robot_xml'))
+    p.add_argument('--robot-mesh-url', default='http://localhost:8090/g1_meshes',
+                   help="where the viewer serves the simplified G1 meshes (/g1_wb/robot markers; real_robot/lichtblick/run.sh)")
     p.add_argument('--speed', type=float, help='operator speed in m/s, for policies trained with one (their policy_contract.json '
                    '"command" record, e.g. 0.1-0.6 m/s): the field gives the direction, this the speed; start low (0.15)')
     p.add_argument('--goal-seed', choices=('ball', 'column'), help='field goal seed; default: the one in the policy contract '
@@ -89,6 +98,11 @@ def parse(argv=None):
     p.add_argument('--upper-alpha', type=float, default=0.5, help='ema: weight of the new target')
     p.add_argument('--upper-cutoff-hz', type=float, default=6.0, help='butter2: cutoff')
     p.add_argument('--upper-rate', type=float, default=0.5, help='rate: slew limit, rad/s')
+    p.add_argument('--plan', action='store_true', help='plan-tracking policies (contract "tracker", e.g. COMBO_FIX): planner v1 '
+                   'in its own process (plan_worker.py); without it they run in their reactive mode (41 reference inputs 0)')
+    p.add_argument('--plan-backend', choices=('trt', 'onnx'), default='trt', help='planner networks: TensorRT engines (Jetson '
+                   'GPU; build them first, cat/trt_nets.py) or ONNX Runtime on the CPU (simulation only: ~0.3-2 s per plan)')
+    p.add_argument('--plan-latency', type=float, default=0.08, help='expected planner answer time, s (continuation start)')
     p.add_argument('--odom-topic', default='/g1_slam/odometry')
     p.add_argument('--map-frame', default='map'); p.add_argument('--odom-frame', default='camera_init')
     p.add_argument('--log-dir', default=None)
@@ -215,6 +229,9 @@ class Bridge:
         self.node.create_subscription(String, '/g1_wb/obstacle_mode', lambda m: self._world('obstacles', m.data.strip().lower()), 5)
         self.node.create_subscription(String, '/g1_wb/speed', lambda m: self._world('speed', m.data.strip()), 5)   # operator speed, m/s
         self.node.create_subscription(PoseStamped, '/g1_wb/goal_pose', self._goal, 5)
+        self.node.create_subscription(String, '/g1_wb/obstacles', lambda m: self._world('edit', m.data.strip()), 10)
+        from geometry_msgs.msg import PointStamped
+        self.node.create_subscription(PointStamped, '/g1_wb/click_point', self._click, 5)
         # raw: one callback = store the bytes (the cloud is parsed only when a field request needs it)
         self.node.create_subscription(PointCloud2, '/g1_slam/obstacles', self._obstacles, QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT), raw=True)
         self.tf = Buffer(); self.tf_listener = TransformListener(self.tf, self.node)
@@ -236,6 +253,8 @@ class Bridge:
         self.pelvis_pub = self.node.create_publisher(PoseStamped, '/g1_wb/pelvis', 5)
         self.goal_pub = self.node.create_publisher(PoseStamped, '/g1_wb/goal', 1)
         self.sites_pub = self.node.create_publisher(PointCloud2, '/g1_wb/sites', 2)
+        self.plan_pub = self.node.create_publisher(MarkerArray, '/g1_wb/plan', 2)      # plan-tracking policies
+        self.robot_pub = self.node.create_publisher(MarkerArray, '/g1_wb/robot', 1)    # the G1 model (meshes from the viewer)
         from tf2_msgs.msg import TFMessage
         from geometry_msgs.msg import TransformStamped
         self.tf_pub = self.node.create_publisher(TFMessage, '/tf', 10)      # map -> g1_wb_pelvis (viewer follows it)
@@ -293,18 +312,27 @@ class Bridge:
         with self.lock:
             self.world.append((kind, value))
 
-    def _goal(self, msg):
-        """A goal from the viewer, in whatever frame it was clicked in -> map xy."""
-        p = msg.pose.position
+    def _map_xy(self, what, frame, p):
+        """A viewer click in whatever frame it was made in -> map xy (None without TF)."""
         try:
             from rclpy.time import Time
-            tf = self.tf.lookup_transform(self.args.map_frame, msg.header.frame_id or self.args.map_frame, Time())
+            tf = self.tf.lookup_transform(self.args.map_frame, frame or self.args.map_frame, Time())
             t = tf.transform
             m = transform(quat_matrix([t.rotation.w, t.rotation.x, t.rotation.y, t.rotation.z]), [t.translation.x, t.translation.y, t.translation.z])
-            xy = (m @ np.array([p.x, p.y, p.z, 1.0]))[:2]
+            return (m @ np.array([p.x, p.y, p.z, 1.0]))[:2]
         except Exception as exc:
-            self.node.get_logger().warn('goal in frame %s: no TF to %s (%s)' % (msg.header.frame_id, self.args.map_frame, exc)); return
-        self._world('goal', xy)
+            self.node.get_logger().warn('%s in frame %s: no TF to %s (%s)' % (what, frame, self.args.map_frame, exc))
+            return None
+
+    def _goal(self, msg):
+        xy = self._map_xy('goal', msg.header.frame_id, msg.pose.position)
+        if xy is not None:
+            self._world('goal', xy)
+
+    def _click(self, msg):
+        xy = self._map_xy('click', msg.header.frame_id, msg.point)
+        if xy is not None:
+            self._world('click', xy)
 
     def _obstacles(self, raw):
         with self.lock:
@@ -363,7 +391,18 @@ class Bridge:
         r = t.transform.rotation; r.w, r.x, r.y, r.z = map(float, quat_wxyz)
         self.tf_pub.publish(self.TFMessage(transforms=[t]))
 
-    def publish_scene(self, scene, waypoints=(), fence=None, start=None, boxes=True):
+    # One palette for the viewer (readable on its light and dark schemes): robot blue (layout), plan violet, goal and
+    # route green, danger red-orange (ESDF), obstacles amber / teal / slate, the selected obstacle and the cursor fuchsia.
+    COLORS = dict(hurdle=(0.96, 0.62, 0.04, 0.8), beam=(0.03, 0.57, 0.70, 0.75), table_top=(0.57, 0.25, 0.05, 0.8),
+                  table_leg=(0.57, 0.25, 0.05, 0.8))
+    WALL = (0.39, 0.45, 0.55, 0.7)
+    SELECTED = (0.85, 0.27, 0.94, 0.9)
+    LABEL = (0.28, 0.33, 0.41, 1.0)
+    ROUTE = (0.09, 0.64, 0.29, 0.6)
+    FENCE = (0.88, 0.11, 0.28, 0.85)
+    PLAN, PLAN_NOW, PLAN_OTHER = (0.49, 0.23, 0.93, 1.0), (0.30, 0.11, 0.58, 1.0), (0.58, 0.64, 0.72, 0.7)
+
+    def publish_scene(self, scene, waypoints=(), fence=None, start=None, boxes=True, selected=None, cursor=None):
         """Virtual boxes (orange), waypoints and the path through them (green), geofence (red). Republished
         periodically by the loop: a viewer that connects later (rosbridge) does not always get latched messages."""
         from visualization_msgs.msg import Marker, MarkerArray
@@ -381,19 +420,38 @@ class Bridge:
         if len(waypoints):
             s0 = scene.start if start is None else start
             path = [(s0[0], s0[1], 0.02)] + [(x, y, 0.02) for x, y in waypoints]
-            line('path', path, (0.2, 0.9, 0.3, 0.9))
-            line('waypoints', [(x, y, GOAL_Z) for x, y in waypoints], (0.2, 0.9, 0.3, 0.9), Marker.SPHERE_LIST, 0.12)
+            line('path', path, self.ROUTE)
+            line('waypoints', [(x, y, GOAL_Z) for x, y in waypoints], self.ROUTE, Marker.SPHERE_LIST, 0.12)
         if fence is not None:
             xmin, xmax, ymin, ymax = fence
             line('geofence', [(xmin, ymin, 0.02), (xmax, ymin, 0.02), (xmax, ymax, 0.02), (xmin, ymax, 0.02), (xmin, ymin, 0.02)],
-                 (1.0, 0.15, 0.15, 1.0), width=0.05)
+                 self.FENCE, width=0.05)
+        labelled = {}
         for k, b in enumerate(scene.boxes if boxes else []):
             m = Marker(); m.header.frame_id = self.args.map_frame; m.ns = 'virtual_scene'; m.id = k; m.type = Marker.CUBE
             m.pose.position.x, m.pose.position.y, m.pose.position.z = map(float, b['center'])
             q = matrix_quat(quat_matrix([np.cos(b['yaw'] / 2), 0, 0, np.sin(b['yaw'] / 2)]))
             m.pose.orientation.w, m.pose.orientation.x, m.pose.orientation.y, m.pose.orientation.z = map(float, q)
             m.scale.x, m.scale.y, m.scale.z = (2 * float(h) for h in b['half_size'])
-            m.color.r, m.color.g, m.color.b, m.color.a = 1.0, 0.45, 0.1, 0.45
+            item = b.get('item')
+            rgba = self.SELECTED if item is not None and item == selected else self.COLORS.get(b.get('category'), self.WALL)
+            m.color.r, m.color.g, m.color.b, m.color.a = rgba
+            arr.markers.append(m)
+            if item is not None:                                  # one label per obstacle, above its highest part
+                top = float(b['center'][2] + b['half_size'][2])
+                if item not in labelled or top > labelled[item][2]:
+                    labelled[item] = (float(b['center'][0]), float(b['center'][1]), top)
+        for item, (x, y, top) in labelled.items():
+            m = Marker(); m.header.frame_id = self.args.map_frame; m.ns = 'obstacle_ids'; m.id = int(item); m.type = Marker.TEXT_VIEW_FACING
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = x, y, top + 0.18
+            m.pose.orientation.w = 1.0; m.scale.z = 0.22; m.text = '#%d' % item
+            m.color.r, m.color.g, m.color.b, m.color.a = self.SELECTED if item == selected else self.LABEL
+            arr.markers.append(m)
+        if cursor is not None:                                    # the last "publish point" click: where Add puts it
+            m = Marker(); m.header.frame_id = self.args.map_frame; m.ns = 'cursor'; m.id = 0; m.type = Marker.CYLINDER
+            m.pose.position.x, m.pose.position.y, m.pose.position.z = float(cursor[0]), float(cursor[1]), 0.01
+            m.pose.orientation.w = 1.0; m.scale.x = m.scale.y = 0.16; m.scale.z = 0.02
+            m.color.r, m.color.g, m.color.b, m.color.a = self.SELECTED
             arr.markers.append(m)
         self.scene_msg = arr
         self.scene_pub.publish(arr)
@@ -407,6 +465,34 @@ class Bridge:
         m.point_step = 4 * len(names); m.row_step, m.is_dense = m.point_step * len(pts), True
         m.data = array.array('B', pts.tobytes())        # Foxy: assigning bytes validates every element (~40 ms)
         return m
+
+    def publish_plan(self, tracker, result):
+        """The executing plan (pelvis path at pelvis height, green; its current point, white) and the last answer's
+        K candidates (grey; the chosen one is the plan)."""
+        from visualization_msgs.msg import Marker, MarkerArray
+        from geometry_msgs.msg import Point
+        arr = MarkerArray()
+        def marker(ns, mid, kind, points, rgba, width):
+            m = Marker(); m.header.frame_id = self.args.map_frame; m.ns = ns; m.id = mid; m.type = kind
+            m.action = 0 if len(points) else 2
+            m.scale.x = m.scale.y = m.scale.z = width; m.pose.orientation.w = 1.
+            m.color.r, m.color.g, m.color.b, m.color.a = rgba
+            m.points = [Point(x=float(x), y=float(y), z=float(z)) for x, y, z in points]
+            arr.markers.append(m)
+        valid = tracker is not None and tracker.valid
+        path = [(x, y, z) for (x, y), z in zip(tracker.plan_xy, tracker.plan_z)] if valid else []
+        marker('plan', 0, Marker.LINE_STRIP, path, self.PLAN, 0.03)
+        here = []
+        if valid:
+            xy, _, z, _ = tracker.plan_at(tracker.plan_t); here = [(xy[0], xy[1], z)]
+        marker('plan_now', 0, Marker.SPHERE_LIST, here, self.PLAN_NOW, 0.08)
+        for k in range(4):
+            pts = []
+            if valid and result is not None and k < len(result['chunks']) and k != result['best']:
+                c, s0 = np.cos(result['yaw0']), np.sin(result['yaw0']); ch = result['chunks'][k]; o = result['origin']
+                pts = [(o[0] + c*x - s0*y, o[1] + s0*x + c*y, z) for x, y, z in ch[:, :3]]
+            marker('plan_candidates', k, Marker.LINE_STRIP, pts, self.PLAN_OTHER, 0.015)
+        self.plan_pub.publish(arr)
 
     def publish_sites(self, positions, sdf):
         """The policy's body sites in the map with their distance to the virtual obstacles (what the policy sees)."""
@@ -557,6 +643,8 @@ def main(argv=None):
         m = args.geofence_from_scene; fence = (min(xs) - m, max(xs) + m, min(ys) - m, max(ys) + m)
     log.info('scene %s anchored at (%.2f, %.2f, %.1f deg); goal (%.2f, %.2f); geofence %s' %
              (scene.name, anchor[0], anchor[1], np.degrees(anchor[2]), scene.goal[0], scene.goal[1], fence))
+    obstacles = ObstacleSet(items_from_boxes(scene.boxes))     # the scene's boxes become editable items
+    scene = VirtualScene(scene_spec(obstacles.boxes(), scene.start, scene.goal, scene.key), anchor=(0., 0., 0.), anchor_at_start=False)
     trained_seed = contract.get('goal_seed', 'ball'); goal_seed = args.goal_seed or trained_seed
     if goal_seed != trained_seed:
         log.warning('goal seed %s, but this policy was trained with %s: out of distribution, simulate first' % (goal_seed, trained_seed))
@@ -567,7 +655,20 @@ def main(argv=None):
     cfg = rn.Config(mount=args.mount, kp_scale=args.kp_scale, geofence=fence, allow_active=args.active, speed=getattr(args, 'speed', None),
                     upper_filter=args.upper_filter, upper_alpha=args.upper_alpha, upper_cutoff_hz=args.upper_cutoff_hz,
                     upper_rate=args.upper_rate)
-    ex = rn.Executor(contract, kin, infer, FieldPlanner(scene), worker, cfg)
+    plans = None
+    if args.plan:
+        if not contract.get('tracker'):
+            raise SystemExit('--plan needs a plan-tracking policy (policy_contract.json "tracker")')
+        if args.speed is None:
+            raise SystemExit('--plan needs --speed (the route speed of the planner goal)')
+        from .plan_worker import PlanWorker
+        pcfg = {k: v for k, v in contract['tracker']['environment_config']['planner'].items() if k != 'path'}
+        plans = PlanWorker(worker, WHOLEBODY / 'planner_v1', pcfg, backend=args.plan_backend)
+        cfg.plan_latency_s = args.plan_latency
+        log.info('planner v1 in the loop (%s backend), expected answer time %.0f ms' % (args.plan_backend, 1e3 * args.plan_latency))
+    elif contract.get('tracker'):
+        log.info('plan-tracking policy without --plan: reactive mode (no reference)')
+    ex = rn.Executor(contract, kin, infer, FieldPlanner(scene), worker, cfg, plans=plans)
     cfg.limits.max_tilt_deg = args.max_tilt_deg
     ex.chain.set_mount_correction(*chain.correction)        # one mount for the anchor above and everything after
     mount_cal = MountCalibrator(ex.chain) if args.mount_autocal else None
@@ -580,6 +681,11 @@ def main(argv=None):
         log.warning('pitch bias %.1f deg: the policy sees itself leaning back that much more (leans forward); not as trained'
                     % args.pitch_bias_deg)
     worker.points_source = bridge.obstacle_points
+    try:
+        from .robot_model import RobotMarkers
+        robot_markers = RobotMarkers(WHOLEBODY / 'robot.xml', args.robot_mesh_url, args.map_frame)
+    except Exception as exc:            # the viewer's model must never stop the executor
+        robot_markers = None; log.warning('no robot model for the viewer: %r' % exc)
 
     history = collections.deque(maxlen=12)              # (system time, q, pelvis pos, quat) at 10 Hz: the lidar's rate
 
@@ -595,7 +701,7 @@ def main(argv=None):
                     sweep=args.self_sweep,
                     capsules=(body_capsules(kin, h[-1][1], h[-1][2], h[-1][3], args.rope_radius) if args.self_filter == 'both' else None))
     worker.body_source = body_now
-    world = dict(scene=scene, scenes=available_scenes())
+    world = dict(scene=scene, scenes=available_scenes(), cursor=None)
 
     def set_speed(text):
         """Operator speed from the viewer: only for operator-speed policies, inside their trained range."""
@@ -614,7 +720,26 @@ def main(argv=None):
 
     def show_world():
         bridge.publish_scene(world['scene'], ex.planner.waypoints, fence, start=ex.planner.route_start,
-                             boxes=worker.mode != 'real')
+                             boxes=worker.mode != 'real', selected=obstacles.selected, cursor=world['cursor'])
+
+    def rebuild(items, selected, start, goal, name, keep_goal=True):
+        """The world from an obstacle list (the caller has checked the robot is not walking). An operator goal
+        survives an edit of the obstacles."""
+        new = VirtualScene(scene_spec(obstacles.boxes(items), start, goal, name), anchor=(0., 0., 0.), anchor_at_start=False)
+        keep_goal = ex.planner.operator_goal if keep_goal else None
+        worker.set_world(scene=new)
+        ok = ex.replace_world(FieldPlanner(new))
+        if ok:
+            world['scene'] = new; obstacles.commit(items, selected)
+            if keep_goal is not None:
+                ex.set_goal(keep_goal)
+        return ok
+
+    def edit_op(value):
+        try:
+            return json.loads(value).get('op')
+        except (ValueError, AttributeError):
+            return None
 
     def apply_world(kind, value):
         """Viewer commands that change what the policy walks in or towards. Never while walking (the speed: any time)."""
@@ -625,6 +750,12 @@ def main(argv=None):
             return
         if kind == 'goal':
             ok = ex.set_goal(value)
+        elif kind == 'click':
+            world['cursor'] = np.asarray(value, float); ok = True; ex.reason = 'click (%.2f, %.2f)' % tuple(value)
+        elif kind == 'edit' and edit_op(value) == 'select':
+            sel = json.loads(value).get('id')
+            obstacles.selected = int(sel) if sel is not None and any(i['id'] == int(sel) for i in obstacles.items) else None
+            ok = True
         elif walking:
             ok = False; ex.reason = 'refused %s %s: stop first (R1+B)' % (kind, value)
         elif kind == 'obstacles':
@@ -644,12 +775,20 @@ def main(argv=None):
                 except Exception as exc:
                     ok = False; ex.reason = 'refused scene %s: %s' % (value, exc)
                 else:
-                    worker.set_world(scene=new); ok = ex.replace_world(FieldPlanner(new))
-                    world['scene'] = new; ex.reason = 'scene %s at the robot' % new.key
+                    ok = rebuild(items_from_boxes(new.boxes), None, new.start, new.goal, new.key, keep_goal=False)
+                    ex.reason = 'scene %s at the robot' % new.key
                     try:
                         ex._check_route()
                     except rn.Fault as exc:
                         ex.reason += ' (%s: go will be refused)' % exc
+        elif kind == 'edit':
+            try:
+                items, sel, text = obstacles.edited(json.loads(value))
+            except (ValueError, TypeError, KeyError) as exc:
+                ok = False; ex.reason = 'refused obstacle edit: %s' % exc
+            else:
+                ok = rebuild(items, sel, world['scene'].start, world['scene'].goal, world['scene'].key)
+                ex.reason = text if ok else ex.reason
         else:
             ok = False
         log.info('%s %s -> %s (%s)' % (kind, value if kind != 'goal' else np.round(value, 2), 'ok' if ok else 'refused', ex.reason))
@@ -756,7 +895,20 @@ def main(argv=None):
                                   goal_xy=None if ex.planner.operator_goal is None else np.round(ex.planner.operator_goal, 2).tolist(),
                                   speed=ex.cfg.speed, speed_range=(contract.get('command') or {}).get('trained_speed_m_s'),
                                   mount_correction_deg=None if mount_cal is None else np.round(np.degrees(ex.chain.correction), 1).tolist(),
-                                  head_warning=mount_warned)
+                                  head_warning=mount_warned,
+                                  route_goal=np.round(np.asarray(ex.planner.waypoints[-1], float)[:2], 2).tolist(),
+                                  obstacle_items=obstacles.status(), selected=obstacles.selected,
+                                  cursor=None if world['cursor'] is None else np.round(world['cursor'], 2).tolist(),
+                                  obstacle_types=catalog(), scenes=world['scenes'])
+                    if plans is not None:
+                        pl = L.get('plan') or {}
+                        res = plans.last
+                        status['plan'] = dict(valid=bool(pl.get('valid')), active=bool(pl.get('active')), go=bool(pl.get('go')),
+                                              plans=pl.get('plans'), drops=pl.get('drops'), alive=plans.alive(), ready=plans.ready,
+                                              plan_s=None if plans.last_compute_s is None else round(plans.last_compute_s, 3),
+                                              clear_m=None if res is None else round(float(res['clear'][res['best']]), 3),
+                                              sideways=None if res is None else bool(res['best'] >= 2),
+                                              error=None if plans.last_error is None else plans.last_error[-300:])
                     bridge.status.publish(bridge.String(data=json.dumps(status)))
                     if ex.state is not None and ex.pose is not None:
                         pos, quat, _ = ex._pelvis(ex.state)
@@ -768,6 +920,14 @@ def main(argv=None):
                             bridge.publish_sites(sites, sdf)
                         g = ex.planner.goal
                         bridge.goal_pub.publish(bridge.pose_msg(args.map_frame, [g[0], g[1], GOAL_Z], [1, 0, 0, 0]))
+                if robot_markers is not None and n % 5 == 3 and ex.state is not None and ex.pose is not None \
+                        and bridge.robot_pub.get_subscription_count():
+                    pelvis = ex._pelvis(ex.state)
+                    if pelvis is not None:
+                        bridge.robot_pub.publish(robot_markers.update(kin.frames(ex.state.q)[0], pelvis[0], pelvis[1],
+                                                                      bridge.node.get_clock().now().to_msg()))
+                if plans is not None and n % 10 == 5 and bridge.plan_pub.get_subscription_count():
+                    bridge.publish_plan(ex.tracker, plans.last)
                 if n % 100 == 50 and bridge.scene_msg is not None:
                     bridge.scene_pub.publish(bridge.scene_msg)
                 # viewer-only outputs: built (numpy + a copy of up to 0.6 MB, in the control thread) only when someone listens
@@ -793,6 +953,8 @@ def main(argv=None):
         if recorder is not None:
             recorder.close()
         worker.close()
+        if plans is not None:
+            plans.close()
         bridge.low_node.destroy_node(); bridge.node.destroy_node(); rclpy.shutdown()
 
 

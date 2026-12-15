@@ -1,0 +1,42 @@
+{
+ "planner": {
+  "file": "planner_first_stage.pt",
+  "sha256": "47ddc0cf8758908a79a7b6cda25d20775a90a65601aa66f00616c6f2e9d24cb8",
+  "step": 100000,
+  "config": {
+   "width": 256,
+   "layers": 6
+  }
+ },
+ "files": {
+  "scene.onnx": "7af7c1fa94ab007d0532c315faaa0da1c41a6972bba61c0c35520e80be4b01c7",
+  "vel.onnx": "d88251054dd3c9fbb252cf4764c1d1fadf6a37463ec2ca0120d8ab20f647f0e6",
+  "planner.npz": "b1312e655c94eb27096e5eba3e70e89728c8e8082ec17660adc0684e17313490"
+ },
+ "grid": {
+  "shape": [
+   40,
+   32,
+   36
+  ],
+  "cell": 0.05,
+  "x0": -0.5,
+  "y0": -0.8,
+  "z0": 0.0,
+  "sdf_range": [
+   -0.1,
+   0.4
+  ]
+ },
+ "spheres": 497,
+ "bodies": 46,
+ "checks": {
+  "onnx_scene_max_abs": 2.682209014892578e-07,
+  "onnx_vel_max_abs": 7.62939453125e-06,
+  "fk_spheres_max_abs_m": 2.156228445793218e-07,
+  "plan_vs_training_max_abs": 7.748603820800781e-07,
+  "plan_clear_diff_m": 1.043081283569336e-07,
+  "best_training": -1,
+  "best_runtime": 1
+ }
+}

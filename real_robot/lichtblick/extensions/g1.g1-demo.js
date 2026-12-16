@@ -281,6 +281,7 @@ function initPanel(context) {
   const fill = (it) => { type.value = it.type; x.value = it.x.toFixed(2); y.value = it.y.toFixed(2); yaw.value = deg(it.yaw).toFixed(0); };
   // every change of the selected obstacle is sent at once; with nothing selected the fields are the next Add, and the
   // type is also what a drag in 3D adds (the executor keeps it: status.obstacle_tool)
+  // sent at once: the executor draws the obstacle there at once and coalesces what comes faster than its field solves
   function changed() {
     if (selected == null) return;
     const xv = Number(x.value), yv = Number(y.value);

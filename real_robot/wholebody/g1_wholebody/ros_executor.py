@@ -778,18 +778,34 @@ def main(argv=None):
         return True, 'speed %.2f m/s' % v
 
     def show_world():
-        bridge.publish_scene(world['scene'], ex.planner.waypoints, fence, start=ex.planner.route_start,
+        bridge.publish_scene(world.get('shown') or world['scene'], ex.planner.waypoints, fence, start=ex.planner.route_start,
                              boxes=worker.mode != 'real', selected=obstacles.selected, cursor=world['cursor'])
 
-    def rebuild(items, selected, start, goal, name, keep_goal=True):
+    WORLD_WAIT_S = 4.0      # an edit waits at most this long for the previous edit's fields
+
+    def world_settled(now):
+        """The fields of the last world change have arrived (or it is WORLD_WAIT_S old: apply the next one anyway)."""
+        since = world.get('since')
+        return since is None or (ex.fields_time is not None and ex.fields_time >= since) or now - since >= WORLD_WAIT_S
+
+    def rebuild(items, selected, start, goal, name, keep_goal=True, force=False):
         """The world from an obstacle list (the caller has checked the robot is not walking). An operator goal
-        survives an edit of the obstacles."""
+        survives an edit of the obstacles. Edits faster than the field solves (a drag, a held arrow) are coalesced:
+        while the previous change's fields are still being solved, only the obstacle list is updated and the newest
+        edit is applied when they arrive (main loop). Applying each edit at once dropped every answer in flight: a
+        2 s drag left the policy without new fields for 8 s -> DAMP 'fields stale'."""
         new = VirtualScene(scene_spec(obstacles.boxes(items), start, goal, name), anchor=(0., 0., 0.), anchor_at_start=False)
+        if not force and not world_settled(ex.clock()):
+            # drawn at once (markers only), the fields follow when the previous solve is in
+            world['deferred'] = (items, selected, start, goal, name, keep_goal); obstacles.commit(items, selected)
+            world['shown'] = new
+            return True
         keep_goal = ex.planner.operator_goal if keep_goal else None
         worker.set_world(scene=new)
         ok = ex.replace_world(FieldPlanner(new))
         if ok:
-            world['scene'] = new; obstacles.commit(items, selected)
+            world['scene'] = new; obstacles.commit(items, selected); world['since'] = ex.clock(); world['deferred'] = None
+            world['shown'] = None
             if keep_goal is not None:
                 ex.set_goal(keep_goal)
         return ok
@@ -951,6 +967,17 @@ def main(argv=None):
                     apply_world(kind, value)
                 except Exception as exc:
                     ex.reason = 'refused %s: internal error' % kind; soft('viewer command %s' % kind, exc)
+            if world.get('deferred') is not None and world_settled(now):
+                try:
+                    d = world['deferred']; world['deferred'] = None
+                    walking = ex.mode == rn.POLICY and ex.planner.hold_xy is None
+                    ok = not walking and rebuild(*d, force=True)
+                    if not ok:
+                        world['shown'] = None
+                    log.info('coalesced obstacle edit -> %s' % ('applied' if ok else 'dropped (walking)'))
+                    show_world()
+                except Exception as exc:
+                    soft('coalesced obstacle edit', exc)
             cmd = ex.step(now)
             if cmd is not None and bridge.lowcmd is not None:
                 bridge.publish_lowcmd(cmd)

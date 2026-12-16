@@ -94,7 +94,7 @@ def parse(argv=None):
                         'still, and warn when the head is off by more than 3 deg)')
     p.add_argument('--pose-latency', type=float, default=0.01,
                    help='shortest delay between a SLAM pose and its arrival here, s (the rest is measured per message)')
-    p.add_argument('--max-tilt-deg', type=float, default=25.,
+    p.add_argument('--max-tilt-deg', type=float, default=40.,
                    help='pelvis tilt (IMU) that DAMPs the robot in STAND/POLICY (fall watchdog; the rope holds a falling '
                         'robot up, so the old 45 never fired)')
     p.add_argument('--pitch-bias-deg', type=float, default=0.,

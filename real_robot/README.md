@@ -100,6 +100,9 @@ is optional. Stopping the node while active sends 0.5 s of damping first.
 `g1.sh up` first stops `livox.service` (stop only; it stays enabled) and waits 12 s for DDS discovery to drop its
 topics, so that SLAM starts our own LiDAR driver (after a reboot that service came up before the clock and sent ~96
 points per scan). It needs sudo without a prompt; otherwise stop it by hand. `G1_KEEP_LIVOX=1` keeps it.
+It also runs `jetson_clocks` (max fixed CPU/GPU/EMC clocks until reboot: less step-time jitter; `G1_NO_CLOCKS=1`
+skips it). Sudo without a prompt for just these two commands, once per robot (validated with visudo):
+`unitree ALL=(root) NOPASSWD: /usr/bin/jetson_clocks, /usr/bin/systemctl stop livox.service` in `/etc/sudoers.d/g1-rr`.
 `g1.sh wb restart [--reanchor]` (or the viewer's **Restart executor** button, two clicks) runs the executor again with the
 same arguments, only in IDLE / DAMP / SHADOW. With `--anchor-at-robot` the scene keeps the anchor of the current SLAM
 session (`runtime/wholebody/logs/scene_anchor.json`), even if the robot has moved; `--reanchor` or a new SLAM session

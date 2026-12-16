@@ -287,6 +287,10 @@ def _apply_roi(out, roi, idx, first, goal):
 
 
 def _worker(requests, results, names, scene_spec, scene_kwargs, static_path, goal_seed='ball'):
+    try:      # below the control loop: a solve may take longer, the 20 ms step must not wait (16 Dec: 40-66 ms loop gaps)
+        os.nice(10)
+    except OSError:
+        pass
     scene, mode = VirtualScene(scene_spec, **scene_kwargs), 'virtual'
     static = StaticEsdf(static_path) if static_path else None
     blocks = [shared_memory.SharedMemory(name=n) for n in names]

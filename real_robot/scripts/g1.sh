@@ -16,7 +16,7 @@
 #                                             'Restart executor' button (exit 75 -> the container's entrypoint starts it again)
 #   g1.sh op <stand|balance|go|stop|damp|reset|shadow|idle>   operator command to the executor
 #   g1.sh up [--geofence XMIN XMAX YMIN YMAX] [--map NAME] [--motors] [executor args]   whole stack once, then the remote
-#                                             (stops livox.service first: our SLAM image runs its own LiDAR driver;
+#                                             (stops livox.service first: our SLAM image runs its own LiDAR driver; runs jetson_clocks;
 #                                             --motors: also the full-rate motor log, ~0.9 core of Python)
 #                                             (--map: localize in NAME, real obstacles = its static ESDF + last 0.5 s of lidar)
 #   g1.sh static-esdf <map> [--extent XMIN XMAX YMIN YMAX]   static ESDF of a saved map (once per map, and again when the
@@ -203,7 +203,7 @@ case "${1:-status}" in
       plan=(--mount "type=bind,src=$engines,dst=/data/planner_engines,readonly=true" -e G1_PLANNER_ENGINES=/data/planner_engines
             "${gpu[@]}")
     fi
-    sudo docker run --detach --name "$wb_name" "${common[@]}" "${plan[@]}" --cpus "${G1_WB_CPUS:-3}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
+    sudo docker run --detach --name "$wb_name" "${common[@]}" "${plan[@]}" --cpus "${G1_WB_CPUS:-6}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
       --memory 3g --shm-size 512m --mount "type=bind,src=$runtime/wholebody/logs,dst=/data/logs" \
       --mount "type=bind,src=$runtime/wholebody/scenes,dst=/data/scenes,readonly=true" -e G1_SCENES_DIR=/data/scenes \
       --mount "type=bind,src=$runtime/slam/maps,dst=/data/maps,readonly=true" "${wb_code[@]}" \
@@ -298,6 +298,11 @@ case "${1:-status}" in
       /usr/bin/sudo -n systemctl stop livox.service 2>/dev/null || {
         echo "cannot stop livox.service without a password: sudo systemctl stop livox, then g1.sh up again (G1_KEEP_LIVOX=1: keep it)" >&2; exit 3; }
       echo "waiting 12 s: DDS discovery keeps the stopped driver's topics that long"; sleep 12
+    fi
+    # fixed max clocks, no deep CPU idle (jetson_clocks, until the next reboot): less step-time jitter; G1_NO_CLOCKS=1 skips it
+    if [[ "${G1_NO_CLOCKS:-0}" != 1 && "$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null)" != performance ]]; then
+      if /usr/bin/sudo -n jetson_clocks 2>/dev/null; then echo "jetson_clocks: max clocks fixed until reboot"
+      else echo "WARNING: jetson_clocks needs sudo without a prompt: run 'sudo jetson_clocks' (step-time jitter is higher without it)" >&2; fi
     fi
     if [[ -n "$map" ]]; then running "$slam_name" || "$0" slam localize "$map"; fi
     running "$slam_name" || "$0" slam odom

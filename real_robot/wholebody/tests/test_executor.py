@@ -148,6 +148,12 @@ class ExecutorTest(unittest.TestCase):
         ex = self.make(); self.to_policy(ex)
         cmd = self.run_steps(ex, 1, buttons=('L2', 'B'))[0]
         self.assert_damped(cmd, 'operator', ex)
+        self.assertEqual(ex.reason, 'operator: remote L2+B')               # the DAMP says who asked for it
+
+    def test_damp_reason_names_the_sender(self):
+        ex = self.make(); self.to_policy(ex)
+        self.assertTrue(ex.command('damp', 'viewer DAMP button'))
+        self.assertEqual(ex.reason, 'operator: viewer DAMP button')
 
     def test_lowstate_dropout(self):
         ex = self.make(); self.to_policy(ex)

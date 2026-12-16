@@ -349,7 +349,7 @@ EOF
     cmd="${2:?operator command}"
     [[ "$cmd" =~ ^(stand|balance|go|stop|damp|reset|shadow|idle)$ ]] || { echo "unknown command $cmd" >&2; exit 2; }
     running "$wb_name" || { echo "executor not running" >&2; exit 3; }
-    sudo docker exec "$wb_name" bash -c "source /opt/ros/foxy/setup.bash && ros2 topic pub --once /g1_wb/operator std_msgs/msg/String '{data: $cmd}'" >/dev/null
+    sudo docker exec "$wb_name" bash -c "source /opt/ros/foxy/setup.bash && ros2 topic pub --once /g1_wb/operator std_msgs/msg/String '{data: \"$cmd:g1 op\"}'" >/dev/null
     sleep 0.5; sudo docker logs --tail 3 "$wb_name" 2>&1 ;;
   status)
     for c in "$slam_name" "$wb_name" g1-rr-foxglove g1-rr-rosbridge g1-rr-demo g1-rr-motorlog g1-cat-bridge g1-cat-perception-preview g1-cat-rosbridge; do

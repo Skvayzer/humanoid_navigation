@@ -184,7 +184,7 @@ function initPanel(context) {
   const opButtons = OPS.map(([cmd, label, color, tip, on]) => {
     const b = button(label, color, tip, () => send(T.operator, cmd)); opRow.append(b); return [b, on];
   });
-  const damp = button("DAMP", "#d02020", "DAMP from any state (L2+B on the remote is faster)", () => send(T.operator, "damp"),
+  const damp = button("DAMP", "#d02020", "DAMP from any state (L2+B on the remote is faster)", () => send(T.operator, "damp:viewer DAMP button"),
     { fontSize: "16px", padding: "8px 18px", marginLeft: "auto" });
   opRow.append(damp);
   const speedRow = row("8px");

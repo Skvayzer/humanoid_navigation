@@ -184,18 +184,19 @@ class Executor:
             if imu_then is not None:
                 self.pose['heading_offset'] = heading(chain) - imu_then
 
-    def command(self, name):
-        """Operator command: shadow | stand | balance | go | stop | idle | damp | reset. True if accepted."""
+    def command(self, name, source=None):
+        """Operator command: shadow | stand | balance | go | stop | idle | damp | reset. True if accepted. source (remote
+        L2+B, viewer, g1 op): goes into the DAMP reason, so a DAMP always says who asked for it."""
         try:
-            return self._command(name)
+            return self._command(name, source)
         except Fault as exc:
             self.reason = 'refused %s: %s' % (name, exc)
             return False
 
-    def _command(self, name):
+    def _command(self, name, source=None):
         now = self.clock()
         if name == 'damp':
-            return self._enter(DAMP, 'operator')
+            return self._enter(DAMP, 'operator' if source is None else 'operator: %s' % source)
         if name == 'reset':
             if self.mode == DAMP:
                 return self._enter(IDLE, 'operator reset after damp')
@@ -543,7 +544,7 @@ class Executor:
                 return None
             remote = self._remote(now, s)               # first: L2+B must act whatever fails below
             if remote is not None:
-                self.command(remote)
+                self.command(remote, 'remote L2+B' if remote == 'damp' else 'remote')
             if self.mode == DAMP:                       # latched damping never waits for perception, nor dies with it
                 try:
                     self._perceive(now, s)              # still wanted: the status and a later 'stand' use the pose

@@ -1039,6 +1039,7 @@ def main(argv=None):
     gc.callbacks.append(gc_watch)
     prev_now = None
 
+    last_damp = None                        # the status keeps why the last DAMP happened (after a reset too)
     dt = contract['control_dt']; t0 = time.monotonic(); k = 0; n = 0; overruns = 0; last_mode = ex.mode
     try:
         while not stop.is_set() and rclpy.ok():
@@ -1065,8 +1066,10 @@ def main(argv=None):
             if pose is not None:
                 ex.on_slam_pose(pose[0], pose[1], received=pose[2], age_s=pose[3])
                 slam_log = np.r_[pose[0][:3, 3], matrix_quat(pose[0][:3, :3])]; slam_stamp = pose[1]
-            for c in cmds:
-                ok = ex.command(c); log.info('operator %s -> %s (%s)' % (c, 'ok' if ok else 'refused', ex.reason))
+            for c in cmds:                          # "damp" or "damp:viewer" (the sender names itself)
+                name, _, src = c.partition(':')
+                ok = ex.command(name.strip(), src.strip() or 'operator topic')
+                log.info('operator %s -> %s (%s)' % (c, 'ok' if ok else 'refused', ex.reason))
             try:
                 if mount_cal is not None and n % 5 == 2 and ex.state is not None and ex.pose is not None:
                     st = ex.state                                   # not moving (hanging in IDLE counts): the mount's samples
@@ -1109,6 +1112,7 @@ def main(argv=None):
                 text = '%s -> %s: %s' % (last_mode, ex.mode, ex.reason)
                 if ex.mode == rn.DAMP:          # Foxy: one call site must keep one severity
                     log.error(text)
+                    last_damp = dict(reason=ex.reason, from_mode=last_mode, at=time.strftime('%H:%M:%S'))
                 else:
                     log.info(text)
                 last_mode = ex.mode
@@ -1142,6 +1146,7 @@ def main(argv=None):
                                   obstacle_items=obstacles.status(), selected=obstacles.selected, obstacle_tool=obstacles.tool, ghost=view['ghost'],
                                   cursor=None if world['cursor'] is None else np.round(world['cursor'], 2).tolist(),
                                   obstacle_types=catalog(), scenes=world['scenes'])
+                    status['last_damp'] = last_damp
                     status['margin'] = dict(sched=rt_mode, gap_max_ms=round(1e3 * max(margin['gap'], margin['gap_win']), 1),
                                             gc_max_ms=round(1e3 * max(margin['gc'], margin['gc_win']), 1),
                                             throttled=None if margin['throttled'] is None else margin['throttled'] - margin['throttled0'])

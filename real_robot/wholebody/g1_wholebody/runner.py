@@ -10,7 +10,14 @@ Modes
   STAND_UP  3 s ramp from the measured posture to the nominal pose (robot hanging on the gantry)
   STAND     PD hold of the nominal pose (gantry only: there is no balance control in this mode)
   POLICY    policy targets + PD gains of the training contract + waist/arm gravity feedforward
-  DAMP      kp = 0, kd = damping on all body joints; latched, entered on any fault or the remote's L2+B
+  DAMP      kp = 0, kd = damping on all body joints; latched, entered on a critical fault or the remote's L2+B
+
+Faults while walking (POLICY). A humanoid falls when it is damped, so DAMP is kept for what the policy cannot stand
+through: L2+B, LowState lost or non-finite, invalid policy output, pelvis tilt / height (already falling), joints
+beyond their limits, motor temperature, an internal error, the SLAM pose lost for `soft_pose_lost_s`, and control step
+overruns that repeat. Everything else (fields stale, real obstacles stale, SLAM pose stale or jumping, outside the
+geofence, a single overrun) is a SOFT HOLD: the policy stays on and balances in place (goal = here, as R1+B); only
+R1+A walks on, and 'go' is refused while the cause lasts.
 
 Active modes (STAND_UP..DAMP) publish every step, including DAMP: the motor drivers keep executing the last
 command they received, so the executor must keep sending damping instead of going quiet.
@@ -52,6 +59,9 @@ class Limits:
     joint_margin_rad: float = 0.20          # beyond the contract's soft limits
     max_policy_s: float = 0.0               # POLICY time limit [s]; 0: none (was 180 s for the first gantry runs)
     max_motor_temp_c: int = 90
+    soft_pose_lost_s: float = 3.0           # soft hold on a stale SLAM pose; blind for this long -> DAMP
+    overrun_damp_count: int = 3             # step overruns (hard limit or a run of budget violations) ...
+    overrun_damp_window_s: float = 5.0      # ... this many within this window -> DAMP; fewer -> soft hold
 
 
 @dataclass
@@ -128,6 +138,8 @@ class Executor:
         self.mode_since = clock(); self.policy_started = None; self.builder_ready = False
         self.stand_from = None
         self.budget_violations = 0
+        self.overrun_times = []             # recent step overruns (soft hold; repeated -> DAMP)
+        self.soft = None                    # soft hold: dict(reason, since, cleared) while the policy balances in place
         self.held = {}                      # remote combo -> first time seen
         self.upper_state = None             # upper_filter memory (waist + arms)
         self.joy = False                    # joystick mode: the left stick places the goal
@@ -211,13 +223,21 @@ class Executor:
         if name == 'go':
             if self.mode == STAND:
                 self._check_policy_preconditions(now); self._check_route()
-                self.builder_ready = False; self.planner.hold_xy = None
+                self.builder_ready = False; self.planner.hold_xy = None; self.soft = None
                 return self._enter(POLICY, 'operator')
             if self.mode == POLICY and self.planner.hold_xy is not None:
+                if self.soft is not None:               # walk on only once the cause is gone
+                    self._check_policy_preconditions(now)
+                    causes = self._soft_checks(now, self.last.get('pelvis_xy'), pose_jump=False)
+                    if causes:
+                        raise Fault('; '.join(causes))
                 self._check_route()
+                self.soft = None; self.reason = 'operator'
                 self.planner.hold_xy = None; self._request_fields(now, force=True)
                 self._resume()
                 return True
+        if name == 'joy' and self.mode == POLICY and self.soft is not None:
+            self.reason = 'refused joy: %s (R1+A first)' % self.reason; return False
         if name == 'joy' and self.mode == POLICY and self.last.get('pelvis_xy') is not None:
             xy = np.asarray(self.last['pelvis_xy'])
             self._set_joy(True); self.planner.hold_xy = None; self._set_route(xy, xy)   # stand here until the stick moves
@@ -272,7 +292,7 @@ class Executor:
         if mode != self.mode:
             self.mode, self.reason, self.mode_since = mode, reason, self.clock()
             if mode != POLICY:
-                self._set_joy(False)
+                self._set_joy(False); self.soft = None
             if mode == POLICY:
                 self.policy_started = self.mode_since
         return True
@@ -436,29 +456,61 @@ class Executor:
         if s.temperature is not None and np.max(s.temperature) > L.max_motor_temp_c:
             raise Fault('motor temperature %d C' % np.max(s.temperature))
         if self.mode == POLICY:
-            if self.pose is None or now - self.pose['received'] > L.pose_timeout_s:
-                raise Fault('SLAM pose stale')
-            if self.prev_pose is not None and self.pose is not self.last.get('checked_pose'):
-                d = self.pose['t'][:3, 3] - self.prev_pose['t'][:3, 3]
-                r = self.prev_pose['t'][:3, :3].T @ self.pose['t'][:3, :3]
-                angle = np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1)))
-                dt = max(1e-3, self.pose['taken'] - self.prev_pose['taken'])
-                if np.linalg.norm(d) > L.pose_jump_m + L.pose_speed_mps * dt or angle > L.pose_jump_deg + L.pose_rate_dps * dt:
-                    raise Fault('SLAM pose jump %.2f m / %.0f deg' % (np.linalg.norm(d), angle))
-                self.last['checked_pose'] = self.pose
-            if self.fields_time is None or now - self.fields_time > L.fields_timeout_s:
-                raise Fault('fields stale')
+            if pelvis is not None and pelvis[0][2] < L.min_pelvis_z_m:
+                raise Fault('pelvis height %.2f m' % pelvis[0][2])
+            causes = self._soft_checks(now, None if pelvis is None else pelvis[0][:2])
+            if causes:
+                self._soft_hold(now, '; '.join(causes), rehold=any(c.startswith('SLAM pose jump') for c in causes))
+            elif self.soft is not None and not self.soft['cleared']:
+                self.soft['cleared'] = True
+                self.reason = 'soft hold (%s): cleared, R1+A walks on' % self.soft['reason']
+
+    def _soft_checks(self, now, xy, pose_jump=True):
+        """Causes of a soft hold (POLICY): the robot is fine, its world model is not. Raises Fault only for a SLAM pose
+        lost so long that balancing on the last one is blind."""
+        L = self.cfg.limits
+        causes = []
+        if self.pose is None or now - self.pose['received'] > L.pose_timeout_s:
+            lost = now - (self.pose['received'] if self.pose is not None else self.mode_since)
+            if lost > L.soft_pose_lost_s:
+                raise Fault('SLAM pose lost %.1f s' % lost)
+            causes.append('SLAM pose stale')
+        elif pose_jump and self.prev_pose is not None and self.pose is not self.last.get('checked_pose'):
+            d = self.pose['t'][:3, 3] - self.prev_pose['t'][:3, 3]
+            r = self.prev_pose['t'][:3, :3].T @ self.pose['t'][:3, :3]
+            angle = np.degrees(np.arccos(np.clip((np.trace(r) - 1) / 2, -1, 1)))
+            dt = max(1e-3, self.pose['taken'] - self.prev_pose['taken'])
+            self.last['checked_pose'] = self.pose
+            if np.linalg.norm(d) > L.pose_jump_m + L.pose_speed_mps * dt or angle > L.pose_jump_deg + L.pose_rate_dps * dt:
+                causes.append('SLAM pose jump %.2f m / %.0f deg' % (np.linalg.norm(d), angle))
+        if self.fields_time is None or now - self.fields_time > L.fields_timeout_s:
+            causes.append('fields stale')
+        try:
             self._check_obstacles(now)
-            if pelvis is not None:
-                x, y, z = pelvis[0]
-                if self.cfg.geofence is not None:
-                    xmin, xmax, ymin, ymax = self.cfg.geofence
-                    if not (xmin <= x <= xmax and ymin <= y <= ymax):
-                        raise Fault('outside geofence (%.2f, %.2f)' % (x, y))
-                if z < L.min_pelvis_z_m:
-                    raise Fault('pelvis height %.2f m' % z)
-            if L.max_policy_s > 0 and now - self.policy_started > L.max_policy_s:
-                raise Fault('policy time limit')
+        except Fault as exc:
+            causes.append(str(exc))
+        if xy is not None and self.cfg.geofence is not None:
+            xmin, xmax, ymin, ymax = self.cfg.geofence
+            if not (xmin <= xy[0] <= xmax and ymin <= xy[1] <= ymax):
+                causes.append('outside geofence (%.2f, %.2f)' % (xy[0], xy[1]))
+        if L.max_policy_s > 0 and self.policy_started is not None and now - self.policy_started > L.max_policy_s:
+            causes.append('policy time limit')
+        return causes
+
+    def _soft_hold(self, now, cause, rehold=False):
+        """Balance in place instead of DAMP (POLICY only): goal = here, as R1+B. rehold: the hold point moves to the
+        pelvis as now seen (after a SLAM jump the robot has not moved, the map has; the old point would make it walk)."""
+        if self.mode != POLICY:
+            return
+        xy = self.last.get('pelvis_xy')
+        if self.soft is None:
+            self.soft = dict(reason=cause, since=now, cleared=False)
+            self._set_joy(False)
+        else:
+            self.soft.update(reason=cause, cleared=False)
+        if xy is not None and (self.planner.hold_xy is None or rehold):
+            self.planner.hold_xy = np.asarray(xy, float).copy(); self._request_fields(now, force=True)
+        self.reason = 'soft hold: %s' % cause
 
     def _remote(self, now, s):
         pressed = remote_buttons(s.remote)
@@ -524,7 +576,16 @@ class Executor:
                 L = self.cfg.limits
                 self.budget_violations = self.budget_violations + 1 if elapsed > L.step_budget_s else 0
                 if elapsed > L.step_hard_limit_s or self.budget_violations >= L.step_budget_violations:
-                    self._enter(DAMP, 'control step overrun %.1f ms' % (1e3 * elapsed))
+                    # one late step is not a fall: soft hold; repeated overruns mean the policy can no longer keep time
+                    self.budget_violations = 0
+                    self.overrun_times = [t for t in self.overrun_times if now - t < L.overrun_damp_window_s] + [now]
+                    text = 'control step overrun %.1f ms' % (1e3 * elapsed)
+                    if len(self.overrun_times) >= L.overrun_damp_count:
+                        self._enter(DAMP, '%s (%d in %.0f s)' % (text, len(self.overrun_times), L.overrun_damp_window_s))
+                    elif self.mode == POLICY:
+                        self._soft_hold(now, text)
+                    else:
+                        self.reason = text
 
     def _perceive(self, now, s):
         """Fields in, pelvis pose, route progress, field requests. Returns the pelvis pose (or None without SLAM)."""

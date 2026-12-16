@@ -155,17 +155,39 @@ class ExecutorTest(unittest.TestCase):
             self.clock.t += 0.02; cmd = ex.step()           # no new LowState for 60 ms
         self.assert_damped(cmd, 'LowState stale', ex)
 
+    def assert_soft_hold(self, cmd, reason_part, ex):
+        self.assertEqual(ex.mode, rn.POLICY, ex.reason); self.assertIn('soft hold', ex.reason)
+        self.assertIn(reason_part, ex.soft['reason'])
+        self.assertIsNotNone(ex.planner.hold_xy)                # balancing in place, goal = here
+        self.assertTrue(np.all(cmd.kp[:29] > 0))                # the policy still drives the body joints
+
     def test_pose_freeze(self):
         ex = self.make(); self.to_policy(ex)
         cmd = None
-        for _ in range(20):
+        for _ in range(20):                                     # 0.4 s: soft hold on the last pose
             self.clock.t += 0.02; self.feed(ex, pose=False); cmd = ex.step()
-        self.assert_damped(cmd, 'SLAM pose stale', ex)
+        self.assert_soft_hold(cmd, 'SLAM pose stale', ex)
+        self.assertFalse(ex.command('go'))                      # refused while the pose is stale
+        for _ in range(150):                                    # blind for > soft_pose_lost_s: DAMP
+            self.clock.t += 0.02; self.feed(ex, pose=False); cmd = ex.step()
+        self.assert_damped(cmd, 'SLAM pose lost', ex)
+
+    def test_pose_freeze_recovers(self):
+        ex = self.make(); self.to_policy(ex)
+        for _ in range(30):
+            self.clock.t += 0.02; self.feed(ex, pose=False); ex.step()
+        self.assertIsNotNone(ex.soft)
+        self.run_steps(ex, 5)
+        self.assertTrue(ex.soft['cleared']); self.assertIn('R1+A', ex.reason)
+        self.assertTrue(ex.command('go'), ex.reason); self.assertIsNone(ex.soft); self.assertIsNone(ex.planner.hold_xy)
 
     def test_pose_jump(self):
         ex = self.make(); self.to_policy(ex)
-        cmd = self.run_steps(ex, 1, pelvis=np.r_[self.scene.start + [0.6, 0.], .78])[0]
-        self.assert_damped(cmd, 'jump', ex)
+        jumped = self.scene.start + [0.6, 0.]
+        cmd = self.run_steps(ex, 1, pelvis=np.r_[jumped, .78])[0]
+        self.assert_soft_hold(cmd, 'jump', ex)
+        self.run_steps(ex, 1, pelvis=np.r_[jumped, .78])
+        np.testing.assert_allclose(ex.planner.hold_xy, ex.last['pelvis_xy'], atol=1e-6)   # held where it is now seen
 
     def test_geofence(self):
         x, y = VirtualScene('sidegap_plain_047', anchor=(0., 0., 0.)).start
@@ -174,9 +196,10 @@ class ExecutorTest(unittest.TestCase):
         cmds = []
         for k in range(1, 30):    # walk the reported pose out slowly (no jump)
             cmds += self.run_steps(ex, 1, pelvis=np.r_[x + 0.02 * k, y, .78])
-            if ex.mode == rn.DAMP:
+            if ex.soft is not None:
                 break
-        self.assert_damped(cmds[-1], 'geofence', ex)
+        self.assert_soft_hold(cmds[-1], 'geofence', ex)
+        self.assertFalse(ex.command('go')); self.assertIn('geofence', ex.reason)
 
     def test_damp_is_latched_and_keeps_publishing(self):
         ex = self.make(); self.to_policy(ex)
@@ -193,7 +216,7 @@ class ExecutorTest(unittest.TestCase):
         cmd = self.run_steps(ex, 1)[0]
         self.assert_damped(cmd, 'invalid policy output', ex)
 
-    def test_step_overrun_damps(self):
+    def test_step_overrun_soft_then_damps(self):
         import time as _time
         slow = {'on': False}
         def infer(obs):
@@ -203,8 +226,11 @@ class ExecutorTest(unittest.TestCase):
         ex = self.make(infer=infer); ex.cfg.limits = rn.Limits()      # default timing limits
         self.run_steps(ex, 2); ex.command('stand'); self.run_steps(ex, 160); ex.command('go'); self.run_steps(ex, 2)
         slow['on'] = True
-        self.run_steps(ex, 1)
+        self.run_steps(ex, 1)                           # one late step: balance in place
+        self.assertEqual(ex.mode, rn.POLICY, ex.reason); self.assertIn('overrun', ex.soft['reason'])
+        self.run_steps(ex, 2)                           # the third within 5 s: DAMP
         self.assertEqual(ex.mode, rn.DAMP); self.assertIn('overrun', ex.reason)
+        slow['on'] = False
         cmd = self.run_steps(ex, 1)[0]
         self.assertTrue(np.all(cmd.kp == 0))
 
@@ -308,7 +334,16 @@ class ExecutorTest(unittest.TestCase):
         self.fields.busy = False; self.run_steps(ex, 60)
         self.fields.mode, self.fields.dynamic, self.fields.busy = 'real', True, True
         cmds = self.run_steps(ex, 120)                          # 2.4 s without a lidar update of the fields
-        self.assert_damped(cmds[-1], 'real obstacles stale', ex)
+        self.assert_soft_hold(cmds[-1], 'real obstacles stale', ex)
+
+    def test_fields_stale_is_a_soft_hold(self):
+        ex = self.make(); self.to_policy(ex)
+        self.fields.busy = True                                 # the field solver stopped answering while walking
+        cmds = self.run_steps(ex, int(8.5 / 0.02))
+        self.assert_soft_hold(cmds[-1], 'fields stale', ex)
+        self.assertFalse(ex.command('joy'))                     # the stick cannot walk it off either
+        self.fields.busy = False; self.run_steps(ex, 20)
+        self.assertTrue(ex.soft['cleared']); self.assertTrue(ex.command('go'), ex.reason)
 
     def test_go_is_refused_on_stale_fields_or_a_route_outside_the_fence(self):
         ex = self.make(); self.run_steps(ex, 2)

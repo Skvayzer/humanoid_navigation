@@ -99,10 +99,10 @@ def parse(argv=None):
     p.add_argument('--pitch-bias-deg', type=float, default=0.,
                    help='real-robot workaround: the policy sees itself pitched back this many degrees more than it is, '
                         'so it holds its torso that much further forward (0 = as trained)')
-    p.add_argument('--leg-filter', choices=('none', 'avg2', 'avg4'), default='none',
-                   help='leg command filter (policy dithering at 25 Hz shook the legs on the robot, 16 Dec); none = as trained')
+    p.add_argument('--leg-filter', choices=('none', 'avg2', 'avg4'),
+                   help='leg command filter; default: ROBOT_FILTERS for the policy, else none (as trained)')
     p.add_argument('--upper-filter', choices=('none', 'avg2', 'avg3', 'avg4', 'median3', 'ema', 'butter2', 'rate'),
-                   help="waist/arm command filter (policy dithering); default: the policy contract's 'upper_filter' (the one it was trained with), else none")
+                   help="waist/arm command filter (policy dithering); default: ROBOT_FILTERS for the policy, else the contract's 'upper_filter' (the one it was trained with), else none")
     p.add_argument('--upper-alpha', type=float, default=0.5, help='ema: weight of the new target')
     p.add_argument('--upper-cutoff-hz', type=float, default=6.0, help='butter2: cutoff')
     p.add_argument('--upper-rate', type=float, default=0.5, help='rate: slew limit, rad/s')
@@ -653,6 +653,12 @@ def cloud_xyz_from_cdr(raw):
     return None
 
 
+# Command filters tuned on the robot, per policy name prefix (the flags override them). combo_fix on the gantry, 16 Dec:
+# the leg targets zig-zag step to step (25 Hz buzz in knees/ankles: avg2 cancels it) and the waist/arms run a period-4
+# cycle (12.5 Hz, waist_r/waist_y: avg4 has its zero there). Leg dq 20-25 Hz 0.37 -> 0.06-0.17 rad/s, waist 12.5 Hz
+# 0.21 -> 0.03; MuJoCo flat_walk_4m unchanged (goal in 16.6 s, no fall). The training contract stays as trained.
+ROBOT_FILTERS = {'combo_fix': dict(legs='avg2', upper='avg4')}
+
 RESTART_EXIT = 75      # wholebody_entrypoint.sh runs the executor again on this code (viewer 'restart' button)
 
 
@@ -688,9 +694,13 @@ def main(argv=None):
     onnx_path, contract_path = policy_paths(args.policy)
     contract = load_contract(contract_path); kin = FastKinematics(contract)
     args.speed = checked_speed(contract, args.speed)
-    trained_filter = contract.get('upper_filter', 'none'); args.upper_filter = args.upper_filter or trained_filter
-    filter_note = None if args.upper_filter == trained_filter else \
-        'upper filter %s, but this policy was trained with %s' % (args.upper_filter, trained_filter)
+    trained_filter = contract.get('upper_filter', 'none')
+    robot = next((v for k, v in ROBOT_FILTERS.items() if Path(args.policy).name.startswith(k)), None)
+    args.leg_filter = args.leg_filter or (robot['legs'] if robot else 'none')
+    args.upper_filter = args.upper_filter or (robot['upper'] if robot else trained_filter)
+    filter_note = None if args.upper_filter == trained_filter and args.leg_filter == 'none' else \
+        'command filters: legs %s, waist/arms %s (trained with legs none, waist/arms %s)%s' % (
+            args.leg_filter, args.upper_filter, trained_filter, '; robot defaults' if robot else '')
     import onnxruntime as ort
     opts = ort.SessionOptions(); opts.intra_op_num_threads = 1; opts.inter_op_num_threads = 1
     session = ort.InferenceSession(str(onnx_path), opts, providers=['CPUExecutionProvider'])

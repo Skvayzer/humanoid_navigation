@@ -35,7 +35,8 @@
 #   --speed M_S            operator-speed policies (V7, V7r): 0.1-0.6, also from the viewer's slider
 #   --plan                 plan-tracking policies (combo_fix_seed0_u150): planner v1 in the loop on the GPU (/g1_wb/plan)
 #   --obstacles virtual|real|both   [--static-map FILE] [--rope-radius 0.5] [--self-filter both|mesh|capsules]
-#   --upper-filter avg4    waist/arm command filter (default: the policy contract's; avg4 stops V7's 12.5 Hz shaking)
+#   --upper-filter avg4    waist/arm command filter (default: ros_executor ROBOT_FILTERS, else the contract's; avg4: 12.5 Hz)
+#   --leg-filter avg2      leg command filter (default: ROBOT_FILTERS, combo_fix = avg2; none = as trained)
 #   --max-tilt-deg 25      fall watchdog   --pitch-bias-deg 0   lean-forward workaround   --no-mount-autocal
 #   --pose-latency 0.01    --mount unitree_urdf|robot_xml
 # Everything on disk stays in $G1_WORKSPACE (default: the directory that contains this checkout).
@@ -345,5 +346,5 @@ EOF
   logs)
     which="${2:-wb}"; [[ "$which" == slam ]] && { tail -n 30 "$runtime/slam/logs/"*.log; exit 0; }
     sudo docker logs --tail 40 "$wb_name" ;;
-  *) sed -n '2,41p' "${BASH_SOURCE[0]}"; exit 2 ;;
+  *) sed -n '2,42p' "${BASH_SOURCE[0]}"; exit 2 ;;
 esac

@@ -18,6 +18,7 @@ Without --active the node can never publish /lowcmd (the publisher is not even c
 """
 import argparse
 import collections
+import gc
 import array
 import json
 import os
@@ -103,6 +104,8 @@ def parse(argv=None):
                    help='leg command filter; default: ROBOT_FILTERS for the policy, else none (as trained)')
     p.add_argument('--upper-filter', choices=('none', 'avg2', 'avg3', 'avg4', 'median3', 'ema', 'butter2', 'rate'),
                    help="waist/arm command filter (policy dithering); default: ROBOT_FILTERS for the policy, else the contract's 'upper_filter' (the one it was trained with), else none")
+    p.add_argument('--rt-priority', type=int, default=40,
+                   help='SCHED_FIFO priority of the control loop thread (0: none); fallback nice -10, else as is')
     p.add_argument('--upper-alpha', type=float, default=0.5, help='ema: weight of the new target')
     p.add_argument('--upper-cutoff-hz', type=float, default=6.0, help='butter2: cutoff')
     p.add_argument('--upper-rate', type=float, default=0.5, help='rate: slew limit, rad/s')
@@ -689,6 +692,30 @@ def session_anchor(args, measured, log):
     return measured
 
 
+def realtime(priority):
+    """The calling thread to SCHED_FIFO (children reset to normal), else nice -10; returns what it got."""
+    if priority > 0:
+        try:
+            os.sched_setscheduler(0, os.SCHED_FIFO | os.SCHED_RESET_ON_FORK, os.sched_param(priority))
+            return 'fifo %d' % priority
+        except (OSError, AttributeError):
+            pass
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, -10)     # Linux: 0 = the calling thread
+        return 'nice -10'
+    except OSError:
+        return 'normal'
+
+
+def cpu_throttled(path='/sys/fs/cgroup/cpu,cpuacct/cpu.stat'):
+    """Times the container hit its CPU quota (cgroup v1, the container's own view), or None."""
+    try:
+        with open(path) as f:
+            return int(next(l.split()[1] for l in f if l.startswith('nr_throttled')))
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
 def main(argv=None):
     args = parse(argv)
     onnx_path, contract_path = policy_paths(args.policy)
@@ -986,6 +1013,23 @@ def main(argv=None):
     zeros29, zeros4, zeros2 = np.zeros(29), np.zeros(4), np.zeros(2)
     slam_log, slam_stamp = np.full(7, np.nan), 0.
 
+    # headroom (16 Dec 2026, real mode: loop gaps up to 34 ms with 4-14 ms steps = waiting for a CPU, not computing):
+    # the loop thread goes real-time (threads/processes started from it later do not inherit it), and the garbage
+    # collector gets the start-up heap frozen and rarer full passes; gc pauses, loop gaps and container CPU throttling
+    # go to the status (margin)
+    rt_mode = realtime(args.rt_priority)
+    log.info('control loop scheduling: %s' % rt_mode)
+    gc.collect(); gc.freeze(); gc.set_threshold(5000, 20, 50)
+    margin = dict(gap=0., gap_win=0., gc=0., gc_win=0., gc_t=None, throttled=None, throttled0=None)
+
+    def gc_watch(phase, info):
+        if phase == 'start':
+            margin['gc_t'] = time.perf_counter()
+        elif margin['gc_t'] is not None:
+            margin['gc_win'] = max(margin['gc_win'], time.perf_counter() - margin['gc_t']); margin['gc_t'] = None
+    gc.callbacks.append(gc_watch)
+    prev_now = None
+
     dt = contract['control_dt']; t0 = time.monotonic(); k = 0; n = 0; overruns = 0; last_mode = ex.mode
     try:
         while not stop.is_set() and rclpy.ok():
@@ -995,6 +1039,15 @@ def main(argv=None):
             bridge.spin_until(deadline)
             low, pose, cmds = bridge.take()
             now = time.monotonic()
+            if prev_now is not None:
+                margin['gap_win'] = max(margin['gap_win'], now - prev_now)
+            prev_now = now
+            if n % 500 == 0:                        # 10 s windows: the status shows the last full one
+                margin.update(gap=margin['gap_win'], gap_win=0., gc=margin['gc_win'], gc_win=0.)
+            if n % 50 == 31:
+                margin['throttled'] = cpu_throttled()
+                if margin['throttled0'] is None:
+                    margin['throttled0'] = margin['throttled']
             if low is not None:
                 try:
                     ex.on_lowstate(decode_lowstate(low[0], received=low[1]))
@@ -1080,6 +1133,9 @@ def main(argv=None):
                                   obstacle_items=obstacles.status(), selected=obstacles.selected, obstacle_tool=obstacles.tool, ghost=view['ghost'],
                                   cursor=None if world['cursor'] is None else np.round(world['cursor'], 2).tolist(),
                                   obstacle_types=catalog(), scenes=world['scenes'])
+                    status['margin'] = dict(sched=rt_mode, gap_max_ms=round(1e3 * max(margin['gap'], margin['gap_win']), 1),
+                                            gc_max_ms=round(1e3 * max(margin['gc'], margin['gc_win']), 1),
+                                            throttled=None if margin['throttled'] is None else margin['throttled'] - margin['throttled0'])
                     if plans is not None:
                         pl = L.get('plan') or {}
                         res = plans.last

@@ -203,7 +203,16 @@ case "${1:-status}" in
       plan=(--mount "type=bind,src=$engines,dst=/data/planner_engines,readonly=true" -e G1_PLANNER_ENGINES=/data/planner_engines
             "${gpu[@]}")
     fi
-    sudo docker run --detach --name "$wb_name" "${common[@]}" "${plan[@]}" --cpus "${G1_WB_CPUS:-6}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
+    # real-time control loop (the executor puts its loop thread in SCHED_FIFO): the kernel has RT group scheduling, so
+    # the container needs an RT budget (per CPU, per 1 s), and its parent cgroup "docker" has none after a reboot (0)
+    rt=(--ulimit rtprio=50 --ulimit nice=30)          # unprivileged user in the container: FIFO up to 50, nice down to -10
+    parent=/sys/fs/cgroup/cpu,cpuacct/docker/cpu.rt_runtime_us
+    if [[ "${G1_WB_RT:-1}" == 1 && -f "$parent" ]]; then
+      (( $(cat "$parent") >= 900000 )) || echo 900000 | /usr/bin/sudo -n tee "$parent" >/dev/null 2>&1 || true
+      if (( $(cat "$parent") >= 900000 )); then rt+=(--cpu-rt-runtime 800000)
+      else echo "WARNING: no RT budget for docker ($parent = $(cat "$parent")): the loop falls back to nice -10" >&2; fi
+    fi
+    sudo docker run --detach --name "$wb_name" "${common[@]}" "${plan[@]}" "${rt[@]}" --cpus "${G1_WB_CPUS:-6}" ${G1_WB_CPUSET:+--cpuset-cpus "$G1_WB_CPUSET"} \
       --memory 3g --shm-size 512m --mount "type=bind,src=$runtime/wholebody/logs,dst=/data/logs" \
       --mount "type=bind,src=$runtime/wholebody/scenes,dst=/data/scenes,readonly=true" -e G1_SCENES_DIR=/data/scenes \
       --mount "type=bind,src=$runtime/slam/maps,dst=/data/maps,readonly=true" "${wb_code[@]}" \

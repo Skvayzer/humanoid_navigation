@@ -102,7 +102,10 @@ topics, so that SLAM starts our own LiDAR driver (after a reboot that service ca
 points per scan). It needs sudo without a prompt; otherwise stop it by hand. `G1_KEEP_LIVOX=1` keeps it.
 It also runs `jetson_clocks` (max fixed CPU/GPU/EMC clocks until reboot: less step-time jitter; `G1_NO_CLOCKS=1`
 skips it). Sudo without a prompt for just these two commands, once per robot (validated with visudo):
-`unitree ALL=(root) NOPASSWD: /usr/bin/jetson_clocks, /usr/bin/systemctl stop livox.service` in `/etc/sudoers.d/g1-rr`.
+`unitree ALL=(root) NOPASSWD: /usr/bin/jetson_clocks, /usr/bin/systemctl stop livox.service, /usr/bin/tee /sys/fs/cgroup/cpu\,cpuacct/docker/cpu.rt_runtime_us`
+in `/etc/sudoers.d/g1-rr`. The last one gives docker an RT budget (0 after a reboot), so `wb` can run the control loop
+in SCHED_FIFO (`--rt-priority`, default 40); without it the loop runs at nice -10. `g1 status` -> `margin`: worst loop gap and
+gc pause over the last 10 s, CPU throttling count since start.
 `g1.sh wb restart [--reanchor]` (or the viewer's **Restart executor** button, two clicks) runs the executor again with the
 same arguments, only in IDLE / DAMP / SHADOW. With `--anchor-at-robot` the scene keeps the anchor of the current SLAM
 session (`runtime/wholebody/logs/scene_anchor.json`), even if the robot has moved; `--reanchor` or a new SLAM session

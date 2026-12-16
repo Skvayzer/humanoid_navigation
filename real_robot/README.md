@@ -90,12 +90,21 @@ left the dead zone; centred = stand; two solvers give a new goal every ~0.35 s, 
 (stand in place); all but L2+B must be held 0.5 s. The whole session from the remote:
 
 ```bash
-real_robot/scripts/g1.sh up                          # SLAM odom + executor (active, IDLE) + Foxglove bridge + motor log
+real_robot/scripts/g1.sh up                          # SLAM odom + executor (active, IDLE) + Foxglove bridge (--motors: + motor log)
 # remote: L1+A stand -> lower the crane -> L1+X balance -> rope slack -> R1+A go ... L2+B damp -> L1+Y reset -> L1+A ...
 real_robot/scripts/g1.sh down
 ```
 Without `--active` the `/lowcmd` publisher is never created. `g1.sh wb active` asks to type `ACTIVE`; `--geofence`
 is optional. Stopping the node while active sends 0.5 s of damping first.
+
+`g1.sh up` first stops `livox.service` (stop only; it stays enabled) and waits 12 s for DDS discovery to drop its
+topics, so that SLAM starts our own LiDAR driver (after a reboot that service came up before the clock and sent ~96
+points per scan). It needs sudo without a prompt; otherwise stop it by hand. `G1_KEEP_LIVOX=1` keeps it.
+`g1.sh wb restart [--reanchor]` (or the viewer's **Restart executor** button, two clicks) runs the executor again with the
+same arguments, only in IDLE / DAMP / SHADOW. With `--anchor-at-robot` the scene keeps the anchor of the current SLAM
+session (`runtime/wholebody/logs/scene_anchor.json`), even if the robot has moved; `--reanchor` or a new SLAM session
+measures it again. `g1.sh status` and `up` end with a Wi-Fi line (band, signal, viewer bridge drops);
+`real_robot/lichtblick/run.sh link` checks the laptop side. On 2.4 GHz the viewer lagged: use the 5 GHz network or a cable.
 
 Not covered by software: a fall in DAMP (that is why the gantry), motors that ignore commands, the vendor
 controller still running (the operator puts the robot in development mode, see the checklist).

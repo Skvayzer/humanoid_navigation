@@ -34,12 +34,19 @@ fi
 #                 one memcpy) and that took ~0.8 core in the driver alone; PointCloud2 is one byte array.
 # FAST_LIO_G1 reads all of them directly (no converter); see src/fast_lio/config/mid360.yaml.
 export G1_LIDAR_SOURCE=
+# A topic counts only when a message arrives: DDS discovery keeps a stopped driver's topic for ~10 s, and on 16 Dec that
+# stale entry made SLAM pick 'livox' with no data at all (FAST-LIO: "Too few input point cloud", floor anchor failed).
+has_data() { [[ -n "$(timeout 3 ros2 topic echo --no-arr "$1" "$2" 2>/dev/null | head -n 1)" ]]; }
 lidar_visible() {
-  if [[ "$(ros2 topic type /utlidar/cloud_livox_mid360 2>/dev/null)" == sensor_msgs/msg/PointCloud2 ]]; then G1_LIDAR_SOURCE=vendor; return 0; fi
-  case "$(ros2 topic type /livox/lidar 2>/dev/null)" in
-    livox_ros_driver2/msg/CustomMsg) G1_LIDAR_SOURCE=livox; return 0 ;;
-    sensor_msgs/msg/PointCloud2) G1_LIDAR_SOURCE=livox-pc2; return 0 ;;
-  esac
+  local types
+  types="$(ros2 topic type /utlidar/cloud_livox_mid360 2>/dev/null || true)"
+  if grep -qx sensor_msgs/msg/PointCloud2 <<<"$types" && has_data /utlidar/cloud_livox_mid360 sensor_msgs/msg/PointCloud2; then
+    G1_LIDAR_SOURCE=vendor; return 0; fi
+  types="$(ros2 topic type /livox/lidar 2>/dev/null || true)"     # may list a stale type next to the live one
+  if grep -qx sensor_msgs/msg/PointCloud2 <<<"$types" && has_data /livox/lidar sensor_msgs/msg/PointCloud2; then
+    G1_LIDAR_SOURCE=livox-pc2; return 0; fi
+  if grep -qx livox_ros_driver2/msg/CustomMsg <<<"$types" && has_data /livox/lidar livox_ros_driver2/msg/CustomMsg; then
+    G1_LIDAR_SOURCE=livox; return 0; fi
   return 1
 }
 for _ in $(seq 1 5); do lidar_visible && break; sleep 1; done

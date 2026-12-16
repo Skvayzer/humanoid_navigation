@@ -89,6 +89,8 @@ class Config:
     remote_hold_s: float = 0.5
     prefetch_radius_m: float = 2.0          # request the next waypoint's fields this far before the switch
     upper_filter: str = 'none'              # waist + arms command filter: none | avg2 | avg3 | avg4 | median3 | ema | butter2 | rate
+    leg_filter: str = 'none'                # legs (0..11): none | avg2 | avg4. 16 Dec: combo_fix's leg targets zig-zag step to
+                                            # step on the robot (~25 Hz buzz in knees/ankles); avg2 cancels it (+10 ms)
     upper_alpha: float = 0.5                # ema: weight of the new target
     upper_cutoff_hz: float = 6.0            # butter2: 2nd-order Butterworth low-pass cutoff
     upper_rate: float = 0.5                 # rate: slew limit of the commanded target, rad/s
@@ -142,6 +144,7 @@ class Executor:
         self.soft = None                    # soft hold: dict(reason, since, cleared) while the policy balances in place
         self.held = {}                      # remote combo -> first time seen
         self.upper_state = None             # upper_filter memory (waist + arms)
+        self.leg_state = None               # leg_filter memory
         self.joy = False                    # joystick mode: the left stick places the goal
         self.joy_heading = None             # robot heading when the stick left the dead zone (its 'forward')
         self.last = {}                      # diagnostics of the last step
@@ -646,7 +649,7 @@ class Executor:
                 self.last['policy_wait'] = 'fields of the hold point'
                 return self._stand(s, 1.)               # never start on another goal's fields: the policy would walk
             obs = self.builder.reset(s.q, pos, quat, self.fields, dq=s.dq, gyro=s.gyro, pelvis_rotation=rot)
-            self.builder_ready = True; self.upper_state = None; self.plan_active = False; self.pelvis_hist = []
+            self.builder_ready = True; self.upper_state = None; self.leg_state = None; self.plan_active = False; self.pelvis_hist = []
             self._plan(now, s, pos, quat)
         else:
             if self.cfg.speed is not None:
@@ -659,7 +662,7 @@ class Executor:
         if self.mode == SHADOW and self.reason.startswith('shadow paused'):
             self.reason = 'shadow'                      # recovered: a full policy step ran again
         policy_targets = self.builder.act(action)
-        targets = self._filter_upper(policy_targets)
+        targets = self._filter_legs(self._filter_upper(policy_targets))
         ff = np.zeros(NUM_BODY)
         if self.c['upper_gravity_compensation']:
             ff[12:] = self.kin.upper_gravity(s.q, quat)
@@ -743,6 +746,24 @@ class Executor:
             want = goal if goal is not None and np.linalg.norm(goal - xy) < self.cfg.joy_update_m else xy
         if goal is None or np.linalg.norm(want - goal) > self.cfg.joy_update_m:
             self._set_route(xy, want); self.next_field_request = 0.
+
+    def _filter_legs(self, raw):
+        """Commanded leg targets (0..11), like _filter_upper: the policy keeps seeing its own unfiltered targets."""
+        kind = self.cfg.leg_filter
+        if kind == 'none':
+            return raw
+        u, out = raw[:12].copy(), raw.copy()
+        if self.leg_state is None:
+            self.leg_state = [u, u, u]
+        h = self.leg_state
+        if kind == 'avg2':                          # zero at 25 Hz, +10 ms
+            out[:12] = 0.5 * (u + h[0])
+        elif kind == 'avg4':                        # zeros at 12.5 and 25 Hz, +30 ms
+            out[:12] = (u + h[0] + h[1] + h[2]) / 4.0
+        else:
+            raise Fault('unknown leg_filter %s' % kind)
+        self.leg_state = [u, h[0], h[1]]
+        return out
 
     def _filter_upper(self, raw):
         """Commanded waist/arm targets (12..28) from the policy's: the policy keeps seeing its own targets in the

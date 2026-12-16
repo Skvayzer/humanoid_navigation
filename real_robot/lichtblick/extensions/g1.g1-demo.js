@@ -195,7 +195,23 @@ function initPanel(context) {
   speed.addEventListener("input", () => { speedSent = Date.now(); speedText.textContent = Number(speed.value).toFixed(2) + " m/s"; });
   speed.addEventListener("change", () => { speedSent = Date.now(); send(T.speed, Number(speed.value).toFixed(2)); });
   speedRow.append(el("span", { color: "var(--label)" }, "speed"), speed, speedText);
-  robot.append(opRow, speedRow);
+  // restart: a new executor process, same arguments, the scene keeps its anchor (executor 'restart' op -> exit 75 -> the
+  // container's entrypoint runs it again); only in IDLE / DAMP / SHADOW, and a second click within 3 s confirms
+  const RESTART_LABEL = "Restart executor";
+  let restartArm = 0, restartTimer = null;
+  const restartBtn = button(RESTART_LABEL, "var(--btn)", "new executor process with the same arguments (IDLE / DAMP / SHADOW only); "
+    + "the scene keeps its anchor; the status pauses for ~15 s", () => {
+    clearTimeout(restartTimer);
+    if (Date.now() - restartArm < 3000) {
+      restartArm = 0; restartBtn.textContent = "Restarting …"; edit({ op: "restart" });
+      restartTimer = setTimeout(() => { restartBtn.textContent = RESTART_LABEL; }, 20000);
+      return;
+    }
+    restartArm = Date.now(); restartBtn.textContent = "Click again to restart";
+    restartTimer = setTimeout(() => { restartArm = 0; restartBtn.textContent = RESTART_LABEL; }, 3000);
+  });
+  const sysRow = row(); sysRow.append(restartBtn);
+  robot.append(opRow, speedRow, sysRow);
 
   // obstacles
   const obs = section("Obstacles");
@@ -338,6 +354,7 @@ function initPanel(context) {
     // robot
     for (const [b, on] of opButtons) enable(b, !!on(s));
     enable(damp, s.mode !== "DAMP");
+    enable(restartBtn, ["IDLE", "DAMP", "SHADOW"].includes(s.mode));
     const range = s.speed_range;
     speedRow.style.display = range ? "flex" : "none";
     if (range) {

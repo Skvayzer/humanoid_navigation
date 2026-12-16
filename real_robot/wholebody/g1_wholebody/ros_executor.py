@@ -20,6 +20,7 @@ import argparse
 import collections
 import array
 import json
+import os
 import signal
 import struct
 import threading
@@ -54,7 +55,10 @@ def parse(argv=None):
     p.add_argument('--scene', required=True, help='cat/wholebody/scenes/<name> or a scene JSON file')
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument('--anchor', nargs=3, type=float, metavar=('X', 'Y', 'YAW'), help='scene start pose in the map')
-    g.add_argument('--anchor-at-robot', action='store_true', help='put the scene start at the pelvis pose when the node starts')
+    g.add_argument('--anchor-at-robot', action='store_true', help='put the scene start at the pelvis pose when the node starts; '
+                   'within one SLAM session (G1_SLAM_SESSION) the first such anchor is kept in <log-dir>/scene_anchor.json and reused '
+                   'by later starts (restarts), unless --reanchor')
+    p.add_argument('--reanchor', action='store_true', help='with --anchor-at-robot: measure a new anchor even if this SLAM session has one')
     p.add_argument('--geofence', nargs=4, type=float, metavar=('XMIN', 'XMAX', 'YMIN', 'YMAX'),
                    help='REAL free floor in the map; POLICY is refused without it')
     p.add_argument('--geofence-from-scene', type=float, metavar='MARGIN',
@@ -95,6 +99,8 @@ def parse(argv=None):
     p.add_argument('--pitch-bias-deg', type=float, default=0.,
                    help='real-robot workaround: the policy sees itself pitched back this many degrees more than it is, '
                         'so it holds its torso that much further forward (0 = as trained)')
+    p.add_argument('--leg-filter', choices=('none', 'avg2', 'avg4'), default='none',
+                   help='leg command filter (policy dithering at 25 Hz shook the legs on the robot, 16 Dec); none = as trained')
     p.add_argument('--upper-filter', choices=('none', 'avg2', 'avg3', 'avg4', 'median3', 'ema', 'butter2', 'rate'),
                    help="waist/arm command filter (policy dithering); default: the policy contract's 'upper_filter' (the one it was trained with), else none")
     p.add_argument('--upper-alpha', type=float, default=0.5, help='ema: weight of the new target')
@@ -214,7 +220,7 @@ class Bridge:
                          cli_args=['--ros-args', '-r', 'tf:=/tf', '-r', 'tf_static:=/tf_static'])
         self.lock = threading.Lock()
         self.pose = None; self.commands = []; self.world = []
-        self.t_map_odom = None; self.obstacles_raw = None
+        self.t_map_odom = None; self.obstacles_raw = None; self._points_cache = None
         self.pose_age = StampAge(floor_s=getattr(args, 'pose_latency', 0.01))
         self.args = args
         # /lowstate (500 Hz on the robot) is NOT spun: one rclpy callback costs ~0.3 ms of Python overhead (Jetson ~1 ms),
@@ -358,11 +364,18 @@ class Bridge:
             item, t_map_odom = self.obstacles_raw, self.t_map_odom
         if item is None or t_map_odom is None or time.monotonic() - item[1] > max_age_s:
             return None
+        key = (id(item), t_map_odom.tobytes())       # one parse per cloud: the field refresh, full solves and the
+        cached = self._points_cache                  # viewer's band all ask for the same one
+        if cached is not None and cached[0] == key:
+            return cached[1]
         pts = cloud_xyz_from_cdr(item[0])
         if pts is None:
             return None
         xyz = pts[:, :3] @ t_map_odom[:3, :3].T + t_map_odom[:3, 3]
-        return xyz if pts.shape[1] == 3 else np.column_stack([xyz, pts[:, 3]])     # + each point's scan time (system clock)
+        out = xyz if pts.shape[1] == 3 else np.column_stack([xyz, pts[:, 3]])     # + each point's scan time (system clock)
+        out.setflags(write=False)                    # shared by all callers
+        self._points_cache = (key, out)
+        return out
 
     def take_world(self):
         with self.lock:
@@ -640,6 +653,36 @@ def cloud_xyz_from_cdr(raw):
     return None
 
 
+RESTART_EXIT = 75      # wholebody_entrypoint.sh runs the executor again on this code (viewer 'restart' button)
+
+
+def session_anchor(args, measured, log):
+    """The scene anchor of this SLAM session: the first --anchor-at-robot start measures and saves it, later starts in the
+    same session (a restart) reuse it, so the scene stays where it was even if the robot has moved. A new SLAM session
+    (G1_SLAM_SESSION = the SLAM container's start time, from g1.sh) or --reanchor measures again."""
+    session = os.environ.get('G1_SLAM_SESSION')
+    if not session or not args.log_dir:
+        return measured
+    path = Path(args.log_dir) / 'scene_anchor.json'
+    if not args.reanchor:
+        try:
+            saved = json.loads(path.read_text())
+            if saved.get('slam_session') == session and saved.get('scene') == args.scene:
+                anchor = tuple(float(v) for v in saved['anchor'])
+                log.info('scene anchor of this SLAM session reused: (%.2f, %.2f, %.1f deg); the robot is now %.2f m from '
+                         'the start (--reanchor: a new one)' % (anchor[0], anchor[1], np.degrees(anchor[2]),
+                                                             np.hypot(measured[0] - anchor[0], measured[1] - anchor[1])))
+                return anchor
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    try:
+        path.write_text(json.dumps(dict(slam_session=session, scene=args.scene, anchor=[float(v) for v in measured],
+                                        time=time.time())))
+    except OSError as exc:
+        log.warning('scene anchor not saved: %r' % exc)
+    return measured
+
+
 def main(argv=None):
     args = parse(argv)
     onnx_path, contract_path = policy_paths(args.policy)
@@ -689,6 +732,8 @@ def main(argv=None):
         anchor = (float(pos[0]), float(pos[1]), heading(rot))
     else:
         anchor = tuple(args.anchor)
+    if args.anchor_at_robot:
+        anchor = session_anchor(args, anchor, log)
     scene = VirtualScene(args.scene, anchor=anchor)
     fence = tuple(args.geofence) if args.geofence else None
     if fence is None and args.geofence_from_scene is not None:
@@ -707,7 +752,7 @@ def main(argv=None):
         log.info('static ESDF layer %s%s' % (args.static_map, ' only (no lidar layer)' if args.no_dynamic else ' + lidar layer'))
     log.info('goal seed %s%s' % (goal_seed, '' if getattr(args, 'speed', None) is None else ', operator speed %.2f m/s' % args.speed))
     cfg = rn.Config(mount=args.mount, kp_scale=args.kp_scale, geofence=fence, allow_active=args.active, speed=getattr(args, 'speed', None),
-                    upper_filter=args.upper_filter, upper_alpha=args.upper_alpha, upper_cutoff_hz=args.upper_cutoff_hz,
+                    upper_filter=args.upper_filter, leg_filter=args.leg_filter, upper_alpha=args.upper_alpha, upper_cutoff_hz=args.upper_cutoff_hz,
                     upper_rate=args.upper_rate)
     plans = None
     if args.plan:
@@ -758,6 +803,7 @@ def main(argv=None):
                     sweep=args.self_sweep,
                     capsules=(body_capsules(kin, h[-1][1], h[-1][2], h[-1][3], args.rope_radius) if args.self_filter == 'both' else None))
     worker.body_source = body_now
+    worker.start_prefetch()      # the cloud is parsed off the control step (real / both)
     world = dict(scene=scene, scenes=available_scenes(), cursor=None)
     view = dict(ghost=True, ghost_shown=False, ghost_pose=None)    # viewer only: the plan's ghost G1 (panel button)
     GHOST_AHEAD_S = 1.0          # where the plan puts the robot 1 s from now (plan_t <= ~1 s: inside the 2 s chunk)
@@ -843,6 +889,12 @@ def main(argv=None):
         elif kind == 'edit' and edit_op(value) == 'ghost':     # viewer only, any time
             view['ghost'] = bool(json.loads(value).get('on')); ok = True
             ex.reason = 'plan ghost %s' % ('on' if view['ghost'] else 'off')
+        elif kind == 'edit' and edit_op(value) == 'restart':   # viewer button: the container's entrypoint starts us again
+            ok = ex.mode in (rn.IDLE, rn.DAMP, rn.SHADOW)
+            if ok:
+                restart['asked'] = True; stop.set(); ex.reason = 'restarting the executor (viewer)'
+            else:
+                ex.reason = 'refused restart in %s: DAMP (L2+B) or IDLE first' % ex.mode
         elif kind == 'edit' and edit_op(value) == 'select':
             sel = json.loads(value).get('id')
             obstacles.selected = int(sel) if sel is not None and any(i['id'] == int(sel) for i in obstacles.items) else None
@@ -919,7 +971,7 @@ def main(argv=None):
         if k in (1, 10, 100) or k % 1000 == 0:
             log.error('%s failed (%d times): %r' % (what, k, exc))
     last_slice = last_cube = None
-    stop = threading.Event()
+    stop = threading.Event(); restart = dict(asked=False)
     signal.signal(signal.SIGINT, lambda *_: stop.set()); signal.signal(signal.SIGTERM, lambda *_: stop.set())
     zeros29, zeros4, zeros2 = np.zeros(29), np.zeros(4), np.zeros(2)
     slam_log, slam_stamp = np.full(7, np.nan), 0.
@@ -1096,7 +1148,11 @@ def main(argv=None):
         if plans is not None:
             plans.close()
         bridge.low_node.destroy_node(); bridge.node.destroy_node(); rclpy.shutdown()
+    if restart['asked']:
+        log.info('exiting for a restart (exit %d)' % RESTART_EXIT)
+        return RESTART_EXIT
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

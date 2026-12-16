@@ -11,6 +11,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import threading
 import time
 from multiprocessing import shared_memory
 from pathlib import Path
@@ -387,6 +388,7 @@ class FieldWorker:
                                         # pose-history dict (t, q, pos, quat, ...); None = no pose yet (no solve)
         self.held, self.refreshing, self.refreshed, self.next_refresh = set(), None, None, 0.
         self.last_refresh_s, self.refreshes, self.refresh_started = None, 0, 0.
+        self._pref, self._pref_thread, self._pref_stop = None, None, threading.Event()
 
     @property
     def pending(self):
@@ -400,9 +402,34 @@ class FieldWorker:
             busy |= {self.refreshed[0].slot, self.refreshed[1].slot}
         return next((i for i in range(len(self.blocks)) if i not in busy), None)
 
+    PREFETCH_PERIOD_S, PREFETCH_MAX_AGE_S = 0.02, 0.25
+
+    def start_prefetch(self):
+        """Call points_source in a background thread (real / both): parsing a cloud and taking it to the map frame took
+        several ms inside the 20 ms control step at 10 Hz, and with a busy CPU some steps overran (16 Dec: 41 ms ->
+        DAMP). The control step then only takes the newest result (_points). Without this thread: called in place."""
+        def loop():
+            while not self._pref_stop.wait(self.PREFETCH_PERIOD_S):
+                src = self.points_source
+                if src is None or self.mode == 'virtual' or not self.dynamic:
+                    self._pref = None
+                    continue
+                try:
+                    self._pref = (src(), time.monotonic())
+                except Exception as exc:     # reported like a missing cloud; the control side sees the obstacles go stale
+                    self._pref = None; self.last_error = 'obstacle points: %r' % (exc,)
+        self._pref_thread = threading.Thread(target=loop, name='obstacle_points', daemon=True)
+        self._pref_thread.start()
+
+    def _points(self):
+        if self._pref_thread is None or not self._pref_thread.is_alive():
+            return self.points_source() if self.points_source is not None else None
+        pref = self._pref
+        return None if pref is None or time.monotonic() - pref[1] > self.PREFETCH_MAX_AGE_S else pref[0]
+
     def _inputs(self):
         """(points, body) for 'real' / 'both', or None when there is no fresh cloud (never solve from nothing)."""
-        points = self.points_source() if self.points_source is not None else None
+        points = self._points()
         if points is None:
             self.last_error = 'no fresh real obstacle cloud'
             return None
@@ -498,6 +525,7 @@ class FieldWorker:
         return new
 
     def close(self):
+        self._pref_stop.set()
         try:
             for q in self.queues:
                 q.put(None)

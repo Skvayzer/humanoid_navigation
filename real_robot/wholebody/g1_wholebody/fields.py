@@ -139,6 +139,79 @@ def solve_fields(base_xy, goal_xy, occupancy, goal_seed='ball'):
     return training_fields(occ, first, DX, goal, goal_seed=goal_seed), goal
 
 
+def route_layers(fields, z=GOAL_Z, z_range=(0.10, 1.40)):
+    """Viewer only, a copy taken in the control thread (~1 ms; the grid's slot may be reused afterwards): the guidance
+    field's xy at height z [X, Y, 2], and the sdf over the body's height range [X, Y, K] (its minimum over K, taken in
+    route_forecast off the control thread, = the obstacles seen from above), with the grid's xy origin and dx."""
+    dx = fields.dx; k = int(np.clip(round((z - fields.origin[2]) / dx), 0, fields.sdf.shape[2] - 1))
+    k0, k1 = (int(np.clip(round((h - fields.origin[2]) / dx), 0, fields.sdf.shape[2] - 1)) for h in z_range)
+    return (np.array(fields.gf[:, :, k, :2], np.float32), np.array(fields.sdf[:, :, k0:k1 + 1], np.float32),
+            np.array(fields.origin[:2], float), float(dx))
+
+
+def _bilinear(a, origin, dx, p):
+    x = np.clip((p - origin) / dx, 0., np.array(a.shape[:2]) - 1.001); i = np.floor(x).astype(int); f = x - i
+    return ((1 - f[0]) * (1 - f[1]) * a[i[0], i[1]] + f[0] * (1 - f[1]) * a[i[0] + 1, i[1]]
+            + (1 - f[0]) * f[1] * a[i[0], i[1] + 1] + f[0] * f[1] * a[i[0] + 1, i[1] + 1])
+
+
+def route_line(layers, start_xy, goal_xy, z=GOAL_Z, step=0.05, max_len=12., reach=0.1):
+    """Viewer only: the path the guidance field leads along, from start_xy to goal_xy (the fields' goal), in xy steps
+    of `step` along the field's horizontal direction. Stops at the goal, at the window edge, where the field has no
+    horizontal direction, or when it turns back on itself (a saddle). Returns [N, 3] at height z."""
+    gf, _, origin, dx = layers
+    p = np.asarray(start_xy, float)[:2].copy(); g = np.asarray(goal_xy, float)[:2]
+    lo, hi = origin, origin + (np.array(gf.shape[:2]) - 1) * dx
+    out = [p.copy()]; last = None
+    for _ in range(int(max_len / step)):
+        if np.linalg.norm(g - p) < reach:
+            out.append(g.copy()); break
+        d = _bilinear(gf, origin, dx, p); n = np.linalg.norm(d)
+        if n < 1e-3:
+            break
+        d = d / n
+        if last is not None and d @ last < -0.5:
+            break
+        p = p + step * d; last = d
+        if (p < lo).any() or (p > hi).any():
+            break
+        out.append(p.copy())
+    return np.c_[np.array(out), np.full(len(out), z)]
+
+
+def route_forecast(layers, start_xy, goal_xy, z=GOAL_Z, clearance=0.20, edge=0.30):
+    """Viewer only: the shortest way from start_xy to goal_xy (clipped into the window, `edge` from its border) that
+    keeps `clearance` from every obstacle seen from above (2D fast marching on the window, a few ms). A forecast of
+    the detour: the robot itself goes waypoint by waypoint. Returns [N, 3] at height z ([0, 3] when blocked)."""
+    import skfmm
+    _, smin, origin, dx = layers
+    smin = smin.min(axis=2) if smin.ndim == 3 else smin
+    shape = np.array(smin.shape)
+    hi = origin + (shape - 1) * dx
+    s = np.asarray(start_xy, float)[:2]; g = np.clip(np.asarray(goal_xy, float)[:2], origin + edge, hi - edge)
+    cell = lambda p: tuple(np.clip(np.round((p - origin) / dx).astype(int), 0, shape - 1))
+    ii, jj = np.meshgrid(np.arange(shape[0]), np.arange(shape[1]), indexing='ij')
+    xy = np.stack((origin[0] + ii * dx, origin[1] + jj * dx), -1)
+    blocked = smin < clearance
+    for p in (s, g):                                       # never walled in at the ends (a robot next to a wall)
+        blocked &= np.linalg.norm(xy - p, axis=-1) > clearance
+    phi = np.ones(smin.shape); phi[cell(g)] = -1.
+    t = skfmm.distance(np.ma.MaskedArray(phi, blocked), dx=dx)
+    t = np.ma.filled(np.ma.asarray(t), np.inf)
+    c = np.array(cell(s))
+    if not np.isfinite(t[tuple(c)]):
+        return np.zeros((0, 3))
+    nb = np.array([(a, b) for a in (-1, 0, 1) for b in (-1, 0, 1) if a or b])
+    out = [s]
+    for _ in range(int(shape.sum() * 2)):
+        n = np.clip(c + nb, 0, shape - 1); k = int(np.argmin(t[n[:, 0], n[:, 1]]))
+        if t[tuple(n[k])] >= t[tuple(c)]:
+            break
+        c = n[k]; out.append(origin + c * dx)
+    out.append(g)
+    return np.c_[np.array(out), np.full(len(out), z)]
+
+
 class FieldPlanner:
     """Waypoints + when to recompute (sim rules): every `period` s and whenever the active waypoint advances."""
 
@@ -192,7 +265,8 @@ def compose(mode, scene, static, points, body, first, shape):
         if occ_v is not None and occ_v.any():
             base = np.minimum(base, fmm_sdf(occ_v))
     else:
-        occ = points_occupancy(pts, first, shape)
+        occ = np.zeros(shape, bool)     # through the refresh's speckle filter: a lone voxel (e.g. a self-filter miss at
+        occ[tuple(dynamic_voxels(pts, first, shape).T)] = True     # the chest) would otherwise sit in base until the next solve
         base = fmm_sdf(occ if occ_v is None else occ | occ_v)
     idx = dynamic_voxels(pts, first, shape, base)
     sdf, blocked = combine(base, idx)

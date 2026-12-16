@@ -49,6 +49,8 @@ THREE_D = {
         '/g1_wb/goal': {'visible': True, 'type': 'arrow', 'arrowScale': [0.3, 0.12, 0.12], 'color': '#16a34aff'},
         '/g1_wb/goal_pose': {'visible': False},
         '/g1_wb/plan': {'visible': True},
+        '/g1_wb/ghost': {'visible': True},          # the plan's ghost G1 (G1 demo panel: Plan ghost on/off)
+        '/g1_wb/route': {'visible': True},          # the guidance field's path to the goal (eye toggle in the topic list)
         '/g1_wb/robot': {'visible': True},          # the G1 model: simplified meshes (g1_meshes/) posed by the executor
         '/g1_wb/esdf_cube': {'visible': False},
         '/g1_wb/sdf_slice': {'visible': False},

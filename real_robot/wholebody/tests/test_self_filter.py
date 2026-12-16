@@ -69,8 +69,8 @@ class SelfFilterTest(unittest.TestCase):
         self.assertGreater(self.surface.inside(timed, h).mean(), .97)       # (the unaligned blend: heading 0, ~15 % missed)
 
     def test_remove_body_keeps_time_column_and_rope(self):
-        h = self.history([self.nominal]); h['rope'] = np.array([0., 0., .78])
-        pts = np.array([[0., 0., 1.6, 5.], [1., 1., .5, 6.]])                       # rope above the pelvis, a box
+        h = self.history([self.nominal]); h['rope'] = L.head_point(self.kin, self.nominal, [0., 0., .78], [1., 0., 0., 0.])
+        pts = np.array([[0., 0., 1.6, 5.], [1., 1., .5, 6.]])                       # rope above the head, a box
         out = L.remove_body(pts, h)
         self.assertEqual(out.shape, (1, 4)); self.assertEqual(out[0, 3], 6.)
 

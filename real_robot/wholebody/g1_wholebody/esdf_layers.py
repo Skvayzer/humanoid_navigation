@@ -27,8 +27,10 @@ DYN_RADIUS_M = 0.52            # dynamic distance truncation (just above the pol
 STATIC_MATCH_M = 0.08          # a lidar voxel this close to the base layer's surface is the base layer (localisation error)
 BODY_RADIUS_M = 0.12           # around each limb segment / field site
 TRUNK_RADIUS_M = 0.20          # pelvis-torso segment
-ROPE_RADIUS_M, ROPE_FROM_Z = 0.50, 1.00     # gantry rope and harness: a column above the pelvis (0.30 m left the swinging
-                                            # ropes at head height in, 2026-11-18); executor --rope-radius
+ROPE_RADIUS_M = 0.20           # gantry rope: a vertical column of this radius up from the head (executor --rope-radius)
+HEAD_RADIUS_M = 0.15           # and a ball round the head where it leaves the harness. Since 2026-12-16; it was a 0.5 m
+                               # column above 1.0-1.2 m round the pelvis axis, which also took a ball or a person at
+                               # the hands (bag 4) and, as a capsule, reached down to 0.7 m with its round end
 STAMP_MAX_VOXELS = 3000        # more dynamic voxels than this are stamped from 8 cm centres (marked occupied at 4 cm)
 FREE_SDF = float(np.linalg.norm(np.array(WINDOW) * DX))     # training's sdf of an empty window
 
@@ -129,9 +131,24 @@ def body_capsules(kin, q, pos, quat, rope_radius=ROPE_RADIUS_M):
             r.append(TRUNK_RADIUS_M if trunk else BODY_RADIUS_M)
     for t in sites.values():
         p = at(t); a.append(p); b.append(p); r.append(BODY_RADIUS_M)
-    p = np.asarray(pos, float)
-    a.append(np.r_[p[:2], ROPE_FROM_Z]); b.append(np.r_[p[:2], 5.]); r.append(rope_radius)
-    return np.array(a), np.array(b), np.array(r)
+    head = at(sites['head'])
+    a.append(head); b.append(head); r.append(HEAD_RADIUS_M)                              # the head ball
+    a.append(head + [0., 0., rope_radius]); b.append(np.r_[head[:2], 5.]); r.append(rope_radius)   # the rope: from the
+    return np.array(a), np.array(b), np.array(r)                                         # head up (round end at its height)
+
+
+def head_point(kin, q, pos, quat):
+    """The model's head site in the map frame: where the gantry rope leaves the robot."""
+    from wholebody_core import quat_matrix
+    _, sites, _ = kin.frames(np.asarray(q, float))
+    return quat_matrix(quat) @ sites['head'][:3, 3] + np.asarray(pos, float)
+
+
+def rope_mask(points, head, rope_radius=ROPE_RADIUS_M, head_radius=HEAD_RADIUS_M):
+    """Points that are the gantry rope: within head_radius of the head, or above it within rope_radius of the vertical
+    through it."""
+    p = np.asarray(points)[:, :3]; h = np.asarray(head, float)
+    return (np.linalg.norm(p - h, axis=1) < head_radius) | ((p[:, 2] >= h[2]) & (np.linalg.norm(p[:, :2] - h[:2], axis=1) < rope_radius))
 
 
 SURFACE_MARGIN_M = 0.06       # a lidar point this close to the robot's mesh surface is the robot (lidar noise ~2 cm; 6 cm
@@ -270,17 +287,16 @@ def band(points, z_range=REAL_Z):
 
 def remove_body(points, body):
     """Drop the robot's own points. body: capsules (a, b, r) from body_capsules (the legacy filter), or a dict from the
-    executor's pose history: dict(t, q, pos, quat, grip, rope) -> the mesh filter at each point's own time (BodySurface),
-    plus the gantry rope column. points [N, 3] or [N, 4] (x, y, z, time); the time column is kept."""
+    executor's pose history: dict(t, q, pos, quat, grip, rope = the head point) -> the mesh filter at each point's own
+    time (BodySurface), plus the gantry rope (rope_mask). points [N, 3] or [N, 4] (x, y, z, time); the time column is kept."""
     if points is None or len(points) == 0 or body is None:
         return points
     if isinstance(body, dict):
         p = np.asarray(points)
         keep = ~body_surface().inside(p, body, body.get('grip', 0.), body.get('sweep', SCAN_SWEEP_S))
         rope = body.get('rope')
-        if rope is not None:                                                  # gantry rope: a column above the pelvis
-            keep &= ~((np.linalg.norm(p[:, :2] - np.asarray(rope)[:2], axis=1) < body.get('rope_radius', ROPE_RADIUS_M))
-                      & (p[:, 2] > ROPE_FROM_Z))
+        if rope is not None:                                                  # gantry rope: head ball + column above it
+            keep &= ~rope_mask(p, rope, body.get('rope_radius', ROPE_RADIUS_M))
         p = p[keep]
         if body.get('capsules') is not None:                                  # 'both': the capsules on top (generous)
             p = remove_body(p, body['capsules'])

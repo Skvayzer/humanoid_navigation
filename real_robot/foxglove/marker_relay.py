@@ -25,7 +25,7 @@ ROBOT_DOMAIN, VIEWER_DOMAIN = 0, 7
 LATCHED = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                      history=HistoryPolicy.KEEP_LAST)
 # streamed (not latched) at the executor: a TRANSIENT_LOCAL subscription would not match its volatile publisher
-STREAMED = {'/g1_wb/plan', '/g1_wb/robot'}
+STREAMED = {'/g1_wb/plan', '/g1_wb/robot', '/g1_wb/route', '/g1_wb/ghost'}
 VOLATILE = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE, durability=DurabilityPolicy.VOLATILE,
                       history=HistoryPolicy.KEEP_LAST)
 

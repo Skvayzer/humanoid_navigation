@@ -114,7 +114,7 @@ class Executor:
             self.tracker = PlanTracker(contract['nominal'][12:], stale_s=self.cfg.plan_stale_s,
                                        expected_latency_s=self.cfg.plan_latency_s)
             self.builder.tracker = self.tracker
-        self.plan_active = False; self.plan_fields = None; self.plan_seq = 0; self.pelvis_hist = []   # plan_fields: goal of the path's fields
+        self.plan_active = False; self.plan_new_world = False; self.plan_fields = None; self.plan_seq = 0; self.pelvis_hist = []   # plan_fields: goal of the path's fields
         self.damp_kd = np.asarray(self.cfg.damp_kd if self.cfg.damp_kd is not None else 2 * contract['kd'], float)
         self.mode = IDLE
         self.reason = 'start'
@@ -255,7 +255,7 @@ class Executor:
             self.reason = 'refused: change the world while standing (stop first)'; return False
         planner.hold_xy = self.planner.hold_xy
         self.planner, self.prefetched, self.inflight = planner, None, None
-        self.route_gen += 1
+        self.route_gen += 1; self.plan_new_world = True       # its first fields rebuild the planner's guidance path
         self.obstacles_grace_until = now + self.cfg.limits.fields_timeout_s     # the new world's first answer is still to come
         self._request_fields(now, force=True)
         return True
@@ -338,6 +338,8 @@ class Executor:
     def _take_fields(self, now, fields, goal, hold=False):
         previous_goal = self.field_goal
         self.fields, self.field_goal, self.field_hold = fields, goal, hold; self.fields_time = self.obstacles_time = now
+        if self.plan_new_world:         # same goal, other obstacles (an edit while standing): the old path may cross them
+            self.plan_fields = None; self.plan_new_world = False
         moved = previous_goal is None or np.linalg.norm(np.asarray(goal)[:2] - np.asarray(previous_goal)[:2]) > .05
         # training's stop latch keeps a stopped robot standing; a new goal (fields that arrived after the robot had
         # started stopping on the old goal's fields, as with slow field solves) resumes it, unless the scene is done

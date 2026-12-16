@@ -43,16 +43,19 @@ class RobotMarkers:
     """A MarkerArray built once; update() only rewrites the poses (Foxy message fields are slow to create)."""
     SILVER, DARK = (0.80, 0.82, 0.85, 1.0), (0.25, 0.27, 0.31, 1.0)     # the model's silver / black, a little lighter
 
-    def __init__(self, xml_path, url_base, frame):
+    def __init__(self, xml_path, url_base, frame, ns='g1', tint=None):
+        """tint: one rgba for every mesh (the plan's ghost), else the model's silver / black."""
         from visualization_msgs.msg import Marker, MarkerArray
         self.meshes = visual_meshes(xml_path)
-        self.msg = MarkerArray()
+        self.msg = MarkerArray(); self.gone = MarkerArray()
         for k, (body, mesh, _, rgba) in enumerate(self.meshes):
-            m = Marker(); m.header.frame_id = frame; m.ns = 'g1'; m.id = k; m.type = Marker.MESH_RESOURCE
+            m = Marker(); m.header.frame_id = frame; m.ns = ns; m.id = k; m.type = Marker.MESH_RESOURCE
             m.mesh_resource = '%s/%s.stl' % (url_base.rstrip('/'), mesh); m.mesh_use_embedded_materials = False
             m.scale.x = m.scale.y = m.scale.z = 1.0
-            m.color.r, m.color.g, m.color.b, m.color.a = self.DARK if rgba[0] < 0.5 else self.SILVER
+            m.color.r, m.color.g, m.color.b, m.color.a = tint or (self.DARK if rgba[0] < 0.5 else self.SILVER)
             self.msg.markers.append(m)
+            d = Marker(); d.header.frame_id = frame; d.ns = ns; d.id = k; d.action = 2       # DELETE: hide it
+            self.gone.markers.append(d)
 
     def update(self, bodies, pelvis_pos, pelvis_quat_wxyz, stamp):
         """bodies: FastKinematics.frames(q)[0] (pelvis frame) -> the MarkerArray in the map frame."""

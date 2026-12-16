@@ -31,7 +31,7 @@ import numpy as np
 
 from wholebody_core import WHOLEBODY, load_contract, quat_matrix
 from . import runner as rn
-from .esdf_layers import body_capsules
+from .esdf_layers import body_capsules, head_point
 from .fields import FieldPlanner, FieldWorker, VirtualScene, GOAL_Z, OBSTACLE_MODES, available_scenes
 from .obstacles import ObstacleSet, TYPES, catalog, item_at, items_from_boxes, scene_spec
 from .frames import MOUNTS, PelvisChain, heading, matrix_quat, transform
@@ -77,8 +77,9 @@ def parse(argv=None):
                         "(last pose), or both (a point either calls the robot is dropped)")
     p.add_argument('--self-sweep', type=float, default=0.15,
                    help='mesh filter: a point is tested against the body over its scan time +- this many seconds')
-    p.add_argument('--rope-radius', type=float, default=0.5,
-                   help='lidar points above 1 m within this of the pelvis axis are the gantry rope / harness, not obstacles')
+    p.add_argument('--rope-radius', type=float, default=0.2,
+                   help='lidar points above the head within this of the vertical through it (and within 0.15 m of the head) '
+                        'are the gantry rope, not obstacles')
     p.add_argument('--grip-radius', type=float, default=0.,
                    help='> 0: points this close to a palm are part of the robot too (an object held in the hand)')
     p.add_argument('--no-dynamic', action='store_true', help="with --static-map: obstacles = the map only, no lidar layer")
@@ -252,10 +253,13 @@ class Bridge:
         self.Image = Image
         self.cube_pub = self.node.create_publisher(Image, '/g1_wb/esdf_cube', 1)   # the whole window, for the viewer's slider
         self._cube_cv, self._cube_next, self._cube_thread = threading.Condition(), None, None
+        self._route_cv, self._route_next, self._route_thread = threading.Condition(), None, None
         self.pelvis_pub = self.node.create_publisher(PoseStamped, '/g1_wb/pelvis', 5)
         self.goal_pub = self.node.create_publisher(PoseStamped, '/g1_wb/goal', 1)
         self.sites_pub = self.node.create_publisher(PointCloud2, '/g1_wb/sites', 2)
         self.plan_pub = self.node.create_publisher(MarkerArray, '/g1_wb/plan', 2)      # plan-tracking policies
+        self.ghost_pub = self.node.create_publisher(MarkerArray, '/g1_wb/ghost', 1)    # viewer: the plan played by a see-through G1
+        self.route_pub = self.node.create_publisher(MarkerArray, '/g1_wb/route', 1)    # viewer: the guidance field's path to the goal
         self.robot_pub = self.node.create_publisher(MarkerArray, '/g1_wb/robot', 1)    # the G1 model (meshes from the viewer)
         from tf2_msgs.msg import TFMessage
         from geometry_msgs.msg import TransformStamped
@@ -504,6 +508,46 @@ class Bridge:
             marker('plan_candidates', k, Marker.LINE_STRIP, pts, self.PLAN_OTHER, 0.015)
         self.plan_pub.publish(arr)
 
+    ROUTE_LINE, ROUTE_FORECAST = (0.98, 0.55, 0.10, 0.95), (0.98, 0.55, 0.10, 0.45)
+
+    def publish_route(self, fields, start_xy, field_goal, final_goal):
+        """Viewer only: the path the guidance field leads along from the pelvis to the fields' goal (orange), then a
+        forecast of the way on to the route's final goal around what the window holds (faint; the robot gets there
+        waypoint by waypoint). Here only a copy of two field layers (~1-2 ms, the grid's slot may be reused); the lines
+        are made and published by a background thread. A newer job replaces one not yet done."""
+        from .fields import route_layers
+        job = (route_layers(fields), np.asarray(start_xy, float), np.asarray(field_goal, float),
+               None if final_goal is None else np.asarray(final_goal, float))
+        with self._route_cv:
+            self._route_next = job; self._route_cv.notify()
+        if self._route_thread is None:
+            self._route_thread = threading.Thread(target=self._route_loop, name='route', daemon=True); self._route_thread.start()
+
+    def _route_loop(self):
+        from visualization_msgs.msg import Marker, MarkerArray
+        from geometry_msgs.msg import Point
+        from .fields import route_forecast, route_line
+        while True:
+            with self._route_cv:
+                while self._route_next is None:
+                    self._route_cv.wait()
+                (layers, start, field_goal, final_goal), self._route_next = self._route_next, None
+            try:
+                line = route_line(layers, start, field_goal)
+                ahead = np.zeros((0, 3))
+                if final_goal is not None and np.linalg.norm(final_goal - field_goal) > 0.2:
+                    ahead = route_forecast(layers, line[-1, :2], final_goal)
+                arr = MarkerArray()
+                for mid, (pts, rgba, width) in enumerate(((line, self.ROUTE_LINE, 0.04), (ahead, self.ROUTE_FORECAST, 0.025))):
+                    m = Marker(); m.header.frame_id = self.args.map_frame; m.ns = 'route'; m.id = mid; m.type = Marker.LINE_STRIP
+                    m.action = 0 if len(pts) > 1 else 2; m.scale.x = width; m.pose.orientation.w = 1.
+                    m.color.r, m.color.g, m.color.b, m.color.a = rgba
+                    m.points = [Point(x=float(x), y=float(y), z=float(z)) for x, y, z in pts]
+                    arr.markers.append(m)
+                self.route_pub.publish(arr)
+            except Exception as exc:  # the viewer's route must never take the executor down
+                self.node.get_logger().warn('route: %r' % exc)
+
     def publish_sites(self, positions, sdf):
         """The policy's body sites in the map with their distance to the virtual obstacles (what the policy sees)."""
         p = np.asarray(positions, float)
@@ -550,16 +594,16 @@ class Bridge:
         m.data = array.array('B', z)
         return m
 
-    def publish_band(self, rope_xy, rope_radius):
+    def publish_band(self, head, rope_radius):
         """/g1_slam/obstacles as the fields take it (before the body filter): map frame, 0.25-1.40 m (no floor, no
         ceiling), without the gantry-rope column; z doubles as intensity for the viewer."""
         pts = self.obstacle_points()
         if pts is None:
             return
-        from .esdf_layers import REAL_Z, ROPE_FROM_Z
+        from .esdf_layers import REAL_Z, rope_mask
         p = pts[(pts[:, 2] > REAL_Z[0]) & (pts[:, 2] < REAL_Z[1])]
-        if rope_xy is not None:
-            p = p[~((np.linalg.norm(p[:, :2] - np.asarray(rope_xy)[:2], axis=1) < rope_radius) & (p[:, 2] > ROPE_FROM_Z))]
+        if head is not None:
+            p = p[~rope_mask(p, head, rope_radius)]
         self.band_pub.publish(self._cloud([p[:, 0], p[:, 1], p[:, 2], p[:, 2]], ('x', 'y', 'z', 'intensity')))
 
     def publish_slice(self, fields):
@@ -694,8 +738,10 @@ def main(argv=None):
     try:
         from .robot_model import RobotMarkers
         robot_markers = RobotMarkers(WHOLEBODY / 'robot.xml', args.robot_mesh_url, args.map_frame)
+        ghost_markers = RobotMarkers(WHOLEBODY / 'robot.xml', args.robot_mesh_url, args.map_frame, ns='ghost',
+                                     tint=(0.25, 0.55, 1.0, 0.35))
     except Exception as exc:            # the viewer's model must never stop the executor
-        robot_markers = None; log.warning('no robot model for the viewer: %r' % exc)
+        robot_markers = ghost_markers = None; log.warning('no robot model for the viewer: %r' % exc)
 
     history = collections.deque(maxlen=12)              # (system time, q, pelvis pos, quat) at 10 Hz: the lidar's rate
 
@@ -707,11 +753,14 @@ def main(argv=None):
             return None
         h = list(history)
         return dict(t=np.array([x[0] for x in h]), q=np.array([x[1] for x in h]), pos=np.array([x[2] for x in h]),
-                    quat=np.array([x[3] for x in h]), grip=args.grip_radius, rope=h[-1][2], rope_radius=args.rope_radius,
+                    quat=np.array([x[3] for x in h]), grip=args.grip_radius, rope=head_point(kin, h[-1][1], h[-1][2], h[-1][3]),
+                    rope_radius=args.rope_radius,
                     sweep=args.self_sweep,
                     capsules=(body_capsules(kin, h[-1][1], h[-1][2], h[-1][3], args.rope_radius) if args.self_filter == 'both' else None))
     worker.body_source = body_now
     world = dict(scene=scene, scenes=available_scenes(), cursor=None)
+    view = dict(ghost=True, ghost_shown=False, ghost_pose=None)    # viewer only: the plan's ghost G1 (panel button)
+    GHOST_AHEAD_S = 1.0          # where the plan puts the robot 1 s from now (plan_t <= ~1 s: inside the 2 s chunk)
 
     def set_speed(text):
         """Operator speed from the viewer: only for operator-speed policies, inside their trained range."""
@@ -775,6 +824,9 @@ def main(argv=None):
                 obstacles.tool = t; ex.reason = 'drag in 3D adds: %s' % TYPES[t][0]
             else:
                 ex.reason = 'refused tool %r: unknown type' % t
+        elif kind == 'edit' and edit_op(value) == 'ghost':     # viewer only, any time
+            view['ghost'] = bool(json.loads(value).get('on')); ok = True
+            ex.reason = 'plan ghost %s' % ('on' if view['ghost'] else 'off')
         elif kind == 'edit' and edit_op(value) == 'select':
             sel = json.loads(value).get('id')
             obstacles.selected = int(sel) if sel is not None and any(i['id'] == int(sel) for i in obstacles.items) else None
@@ -936,7 +988,7 @@ def main(argv=None):
                                   mount_correction_deg=None if mount_cal is None else np.round(np.degrees(ex.chain.correction), 1).tolist(),
                                   head_warning=mount_warned,
                                   route_goal=np.round(np.asarray(ex.planner.waypoints[-1], float)[:2], 2).tolist(),
-                                  obstacle_items=obstacles.status(), selected=obstacles.selected, obstacle_tool=obstacles.tool,
+                                  obstacle_items=obstacles.status(), selected=obstacles.selected, obstacle_tool=obstacles.tool, ghost=view['ghost'],
                                   cursor=None if world['cursor'] is None else np.round(world['cursor'], 2).tolist(),
                                   obstacle_types=catalog(), scenes=world['scenes'])
                     if plans is not None:
@@ -965,8 +1017,28 @@ def main(argv=None):
                     if pelvis is not None:
                         bridge.robot_pub.publish(robot_markers.update(kin.frames(ex.state.q)[0], pelvis[0], pelvis[1],
                                                                       bridge.node.get_clock().now().to_msg()))
+                if ghost_markers is not None and plans is not None and n % 5 == 1 and bridge.ghost_pub.get_subscription_count():
+                    tr = ex.tracker                 # 10 Hz: the plan GHOST_AHEAD_S ahead, as planned (no smoothing:
+                    if view['ghost'] and tr is not None and tr.valid:     # it would blur the steps; a replan may jump)
+                        t = min(tr.plan_t + GHOST_AHEAD_S, 2.0)
+                        xy, yaw, z, up = tr.plan_at(t)
+                        sm = np.r_[xy, z, tr._interp(tr.plan_roll, t), tr._interp(tr.plan_pitch, t), tr._interp(tr.plan_legs, t), up]
+                        view['ghost_yaw'] = yaw
+                        r, p, y = sm[3], sm[4], view['ghost_yaw']
+                        cr, sr, cp, sp, cy, sy = np.cos(r / 2), np.sin(r / 2), np.cos(p / 2), np.sin(p / 2), np.cos(y / 2), np.sin(y / 2)
+                        quat = [cr*cp*cy + sr*sp*sy, sr*cp*cy - cr*sp*sy, cr*sp*cy + sr*cp*sy, cr*cp*sy - sr*sp*cy]
+                        bridge.ghost_pub.publish(ghost_markers.update(kin.frames(sm[5:])[0], sm[:3], quat,
+                                                                     bridge.node.get_clock().now().to_msg()))
+                        view['ghost_shown'] = True
+                    elif view['ghost_shown']:
+                        bridge.ghost_pub.publish(ghost_markers.gone); view['ghost_shown'] = False; view['ghost_pose'] = None
                 if plans is not None and n % 10 == 5 and bridge.plan_pub.get_subscription_count():
                     bridge.publish_plan(ex.tracker, plans.last)
+                if n % 50 == 17 and ex.fields is not None and ex.field_goal is not None and ex.state is not None \
+                        and ex.pose is not None and bridge.route_pub.get_subscription_count():     # 1 Hz
+                    pel = ex._pelvis(ex.state); pl = ex.planner
+                    bridge.publish_route(ex.fields, pel[0][:2], np.asarray(ex.field_goal)[:2],
+                                         None if pl.hold_xy is not None else pl.waypoints[-1])
                 if n % 100 == 50 and bridge.scene_msg is not None:
                     bridge.scene_pub.publish(bridge.scene_msg)
                 # viewer-only outputs: built (numpy + a copy of up to 0.6 MB, in the control thread) only when someone listens
@@ -974,7 +1046,7 @@ def main(argv=None):
                     last_slice = ex.fields
                     bridge.publish_slice(ex.fields)
                 if n % 25 == 7 and bridge.band_pub.get_subscription_count():                  # 2 Hz: the lidar the fields use
-                    bridge.publish_band(history[-1][2] if history else None, args.rope_radius)
+                    bridge.publish_band(head_point(kin, *history[-1][1:4]) if history else None, args.rope_radius)
                 if n % 25 == 12 and ex.fields is not None and ex.fields is not last_cube and bridge.cube_pub.get_subscription_count():
                     last_cube = ex.fields
                     bridge.publish_cube(ex.fields)

@@ -7,7 +7,7 @@ kept point close to the body is a self-filter miss (in a bag without objects nea
   python tools/self_filter_replay.py BAG [--variant name=value ...] [--every N] [--export OUT.npz]
 
 Variant keys: points (open: the filter's model, dex3: fingers curled), mount (frames.MOUNTS name), margin (m, mesh surface), sweep (s), capsules (0/1), body_r, trunk_r (capsule
-radii, m), rope_r (m), rope_z (m). Defaults = the executor's defaults.
+radii, m), rope_r (m, column up from the head), head_r (m, ball round the head). Defaults = the executor's defaults.
 """
 import argparse
 import sys
@@ -29,7 +29,7 @@ from wholebody_core import load_contract                                    # no
 DEX3_POINTS = el.BODY_POINTS.with_name('body_points_dex3.npz')
 OPEN_POINTS = el.BODY_POINTS.with_name('body_points.npz')     # tools/curl_body_points.py: the fingers curled
 DEFAULT = dict(points='dex3', mount='fit_2026_12_16', margin=el.SURFACE_MARGIN_M, sweep=0.15, capsules=1, body_r=el.BODY_RADIUS_M,
-               trunk_r=el.TRUNK_RADIUS_M, rope_r=el.ROPE_RADIUS_M, rope_z=el.ROPE_FROM_Z)
+               trunk_r=el.TRUNK_RADIUS_M, rope_r=el.ROPE_RADIUS_M, head_r=el.HEAD_RADIUS_M)
 HISTORY_LEN, HISTORY_DT = 12, 0.1      # the executor's deque(maxlen=12) at 10 Hz
 NEAR_M = 1.5                           # points this far (horizontally) from the pelvis are not evaluated / exported
 KEPT, MESH, ROPE, CAPSULE = 0, 1, 2, 3
@@ -131,7 +131,7 @@ class Replay:
         v = dict(DEFAULT, **variant)
         hist = self.history(v['mount'])
         ht = np.array([h[0] for h in hist])
-        el.BODY_RADIUS_M, el.TRUNK_RADIUS_M, el.ROPE_FROM_Z = v['body_r'], v['trunk_r'], v['rope_z']
+        el.BODY_RADIUS_M, el.TRUNK_RADIUS_M, el.HEAD_RADIUS_M = v['body_r'], v['trunk_r'], v['head_r']
         surf = self.surface(v['margin'], v['points']); frames = []
         for k, (tb, pts) in enumerate(self.clouds):
             if k % every:
@@ -150,10 +150,12 @@ class Replay:
             p = p[np.linalg.norm(p[:, :2] - pel[:2], axis=1) < NEAR_M]
             label = np.full(len(p), KEPT, np.int8)
             label[surf.inside(p, body, 0., v['sweep'])] = MESH
-            rope = (np.linalg.norm(p[:, :2] - pel[:2], axis=1) < v['rope_r']) & (p[:, 2] > v['rope_z'])
+            head = el.head_point(self.kin, h[-1][1], h[-1][2], h[-1][3])
+            rope = el.rope_mask(p, head, v['rope_r'], v['head_r'])
             label[(label == KEPT) & rope] = ROPE
+            caps = None
             if v['capsules']:
-                a, b, r = el.body_capsules(self.kin, h[-1][1], h[-1][2], h[-1][3], v['rope_r'])
+                a, b, r = caps = el.body_capsules(self.kin, h[-1][1], h[-1][2], h[-1][3], v['rope_r'])
                 kept = np.flatnonzero(label == KEPT)
                 left = el.remove_body(p[kept], (a, b, r))
                 gone = np.ones(len(kept), bool)
@@ -166,7 +168,10 @@ class Replay:
             dist[kept] = self.body_distance(p[kept, :3], p[kept, 3], h)
             f = dict(t=tb, pelvis=pel, quat=h[-1][3], q=h[-1][1], label=label, dist=dist)
             if export:
-                f['xyz'] = p[:, :3].astype(np.float32)
+                f['xyz'] = p[:, :3].astype(np.float32); f['caps'] = caps; f['hist'] = h
+                f['lidar'] = self.t_map_body(tb)
+                rest = pts[(np.linalg.norm(pts[:, :2] - pel[:2], axis=1) < NEAR_M) & ~np.isin(np.arange(len(pts)), [])]
+                f['context'] = rest[(rest[:, 2] <= el.REAL_Z[0]) | (rest[:, 2] >= el.REAL_Z[1]), :3].astype(np.float32)
             frames.append(f)
         return frames
 

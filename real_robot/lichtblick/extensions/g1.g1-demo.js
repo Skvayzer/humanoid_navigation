@@ -266,7 +266,15 @@ function initPanel(context) {
   legendText.style.justifyContent = "space-between"; legendText.style.fontSize = "11px"; legendText.style.color = "var(--muted)";
   legendText.append(el("span", null, "inside"), el("span", null, "0.15 m"), el("span", null, "0.25 m"), el("span", null, "≥ 0.35 m: not drawn"));
   const numbers = el("div", { marginTop: "8px", fontSize: "12px", color: "var(--label)", fontVariantNumeric: "tabular-nums", whiteSpace: "pre-wrap" });
-  esdf.append(zRow, legend, legendText, numbers);
+  const ghostRow = row("8px");
+  ghostRow.style.marginTop = "8px";
+  let ghostOn = true, ghostSent = 0;
+  const ghost = button("Plan ghost: on", "var(--btn)", "a see-through G1 playing the planner's 2 s plan (viewer only)", () => {
+    ghostOn = !ghostOn; ghostSent = Date.now(); edit({ op: "ghost", on: ghostOn }); showGhost();
+  });
+  const showGhost = () => { ghost.textContent = "Plan ghost: " + (ghostOn ? "on" : "off"); ghost.style.opacity = ghostOn ? "1" : "0.55"; };
+  ghostRow.append(ghost);
+  esdf.append(zRow, legend, legendText, ghostRow, numbers);
 
   // ------------------------------------------------------------------ editor state
   let selected = null, items = [], lastCursor = "", lastSelected = undefined, lastSelText = "", typesShown = "", scenesShown = "";
@@ -382,6 +390,7 @@ function initPanel(context) {
     showList();
 
     // numbers
+    if (typeof s.ghost === "boolean" && Date.now() - ghostSent > 1500 && s.ghost !== ghostOn) { ghostOn = s.ghost; showGhost(); }
     numbers.textContent =
       "step " + fmt(s.step_ms, 1) + " ms · overruns " + (s.overruns ?? "–") + " · fields age " + fmt(s.fields_age_s, 1) + " s (solve " + fmt(s.field_solve_s) + " s)" +
       (p ? "\nplanner " + (p.plan_s != null ? (1e3 * p.plan_s).toFixed(0) : "–") + " ms · clearance " + (p.clear_m != null ? (100 * p.clear_m).toFixed(0) : "–") +

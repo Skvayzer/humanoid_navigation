@@ -311,7 +311,7 @@ of the last full solve (up to ~1 s old).
 
 **Self-filter.** The robot's own lidar points are removed with its visual meshes (`body_points.npz`, 4 cm margin)
 posed at each point's scan time from a 10 Hz pose history (± `--self-sweep`, 0.15 s), plus the old capsules
-(`--self-filter both`), plus a column above the pelvis for the gantry rope (`--rope-radius`, 0.5 m).
+(`--self-filter both`), plus the gantry rope: a 15 cm ball round the head and a 20 cm column up from it (`--rope-radius`).
 
 **Pelvis pose.** Position: the SLAM pose of the LiDAR, through the head mount (URDF: 0.43 m above `torso_link`,
 2.9° pitch) and the waist joints. Roll/pitch: the pelvis IMU (it agrees with the feet's kinematics within ~1°).

@@ -125,6 +125,12 @@
     "/g1_wb/plan": {
      "visible": true
     },
+    "/g1_wb/ghost": {
+     "visible": true
+    },
+    "/g1_wb/route": {
+     "visible": true
+    },
     "/g1_wb/robot": {
      "visible": true
     },

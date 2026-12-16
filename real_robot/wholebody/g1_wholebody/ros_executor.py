@@ -1005,7 +1005,7 @@ def main(argv=None):
                                   field_solve_s=None if worker.last_compute_s is None else round(worker.last_compute_s, 2),
                                   field_refresh_s=None if worker.last_refresh_s is None else round(worker.last_refresh_s, 3),
                                   field_refreshes=worker.refreshes,
-                                  field_error=worker.last_error, policy_wait=L.get('policy_wait'), active_allowed=args.active,
+                                  field_error=worker.last_error, soft_hold=None if ex.soft is None else dict(reason=ex.soft['reason'], cleared=ex.soft['cleared']), policy_wait=L.get('policy_wait'), active_allowed=args.active,
                                   field_goal=None if ex.field_goal is None else np.round(np.asarray(ex.field_goal)[:2], 2).tolist(),
                                   field_hold=ex.field_hold, latch=int(ex.builder.stop) if ex.builder_ready else None,
                                   obstacles=worker.mode, scene=world['scene'].key, scene_id=world['scene'].name,
@@ -1038,14 +1038,16 @@ def main(argv=None):
                             bridge.publish_sites(sites, sdf)
                         g = ex.planner.goal
                         bridge.goal_pub.publish(bridge.pose_msg(args.map_frame, [g[0], g[1], GOAL_Z], [1, 0, 0, 0]))
-                if robot_markers is not None and n % 5 == 3 and ex.state is not None and ex.pose is not None \
+                # viewer rates fit a shared 2.4 GHz link (~0.4 MB/s measured 16 Dec): robot + ghost 5 Hz, lidar band 1 Hz,
+                # esdf cube 0.5 Hz; at 2x that the bridge outbox filled and the viewer lagged further and further behind
+                if robot_markers is not None and n % 10 == 3 and ex.state is not None and ex.pose is not None \
                         and bridge.robot_pub.get_subscription_count():
                     pelvis = ex._pelvis(ex.state)
                     if pelvis is not None:
                         bridge.robot_pub.publish(robot_markers.update(kin.frames(ex.state.q)[0], pelvis[0], pelvis[1],
                                                                       bridge.node.get_clock().now().to_msg()))
-                if ghost_markers is not None and plans is not None and n % 5 == 1 and bridge.ghost_pub.get_subscription_count():
-                    tr = ex.tracker                 # 10 Hz: the plan GHOST_AHEAD_S ahead, as planned (no smoothing:
+                if ghost_markers is not None and plans is not None and n % 10 == 1 and bridge.ghost_pub.get_subscription_count():
+                    tr = ex.tracker                 # 5 Hz: the plan GHOST_AHEAD_S ahead, as planned (no smoothing:
                     if view['ghost'] and tr is not None and tr.valid:     # it would blur the steps; a replan may jump)
                         t = min(tr.plan_t + GHOST_AHEAD_S, 2.0)
                         xy, yaw, z, up = tr.plan_at(t)
@@ -1072,9 +1074,9 @@ def main(argv=None):
                 if n % 50 == 25 and ex.fields is not None and ex.fields is not last_slice and bridge.slice_pub.get_subscription_count():
                     last_slice = ex.fields
                     bridge.publish_slice(ex.fields)
-                if n % 25 == 7 and bridge.band_pub.get_subscription_count():                  # 2 Hz: the lidar the fields use
+                if n % 50 == 7 and bridge.band_pub.get_subscription_count():                  # 1 Hz: the lidar the fields use
                     bridge.publish_band(head_point(kin, *history[-1][1:4]) if history else None, args.rope_radius)
-                if n % 25 == 12 and ex.fields is not None and ex.fields is not last_cube and bridge.cube_pub.get_subscription_count():
+                if n % 100 == 12 and ex.fields is not None and ex.fields is not last_cube and bridge.cube_pub.get_subscription_count():
                     last_cube = ex.fields
                     bridge.publish_cube(ex.fields)
             except Exception as exc:

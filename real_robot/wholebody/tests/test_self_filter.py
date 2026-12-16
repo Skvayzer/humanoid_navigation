@@ -75,5 +75,20 @@ class SelfFilterTest(unittest.TestCase):
         self.assertEqual(out.shape, (1, 4)); self.assertEqual(out[0, 3], 6.)
 
 
+    def test_rope_cone_takes_a_trailing_rope_not_a_beam_ahead(self):
+        head, back = np.array([0., 0., 1.25]), np.array([-1., 0.])           # goal at +x: the rope trails to -x
+        t = np.linspace(.05, .6, 12)
+        rope = np.column_stack([-t * .9, np.zeros_like(t), 1.25 + t * .9])     # 42 deg from the vertical, back and up
+        self.assertFalse(L.rope_mask(rope, head).all())                         # the column alone misses it
+        self.assertTrue(L.rope_mask(rope, head, back=back).all())
+        beam = np.column_stack([np.linspace(.21, .45, 6), np.zeros(6), np.full(6, 1.30)])   # ahead (past the ball and column), at head height
+        self.assertFalse(L.rope_mask(beam, head, back=back).any())
+        wall = np.array([[-.45, 0., .9], [-.3, .5, 1.3]])                       # behind but low / off to the side
+        self.assertFalse(L.rope_mask(wall, head, back=back).any())
+
+    def test_rope_back_points_away_from_the_goal(self):
+        np.testing.assert_allclose(L.rope_back([0., 0., 1.2], [2., 0.], [1., 0., 0., 0.]), [-1., 0.])
+        np.testing.assert_allclose(L.rope_back([2., 0., 1.2], [2., .1], [1., 0., 0., 0.]), [-1., 0.], atol=1e-9)
+
 if __name__ == '__main__':
     unittest.main()

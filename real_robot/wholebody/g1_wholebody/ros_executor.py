@@ -33,7 +33,7 @@ import numpy as np
 
 from wholebody_core import WHOLEBODY, load_contract, quat_matrix
 from . import runner as rn
-from .esdf_layers import body_capsules, head_point
+from .esdf_layers import body_capsules, head_point, rope_back
 from .fields import FieldPlanner, FieldWorker, VirtualScene, GOAL_Z, OBSTACLE_MODES, available_scenes
 from .obstacles import ObstacleSet, TYPES, catalog, item_at, items_from_boxes, scene_spec
 from .frames import MOUNTS, PelvisChain, heading, matrix_quat, transform
@@ -610,7 +610,7 @@ class Bridge:
         m.data = array.array('B', z)
         return m
 
-    def publish_band(self, head, rope_radius):
+    def publish_band(self, head, rope_radius, back=None):
         """/g1_slam/obstacles as the fields take it (before the body filter): map frame, 0.25-1.40 m (no floor, no
         ceiling), without the gantry-rope column; z doubles as intensity for the viewer."""
         pts = self.obstacle_points()
@@ -619,7 +619,7 @@ class Bridge:
         from .esdf_layers import REAL_Z, rope_mask
         p = pts[(pts[:, 2] > REAL_Z[0]) & (pts[:, 2] < REAL_Z[1])]
         if head is not None:
-            p = p[~rope_mask(p, head, rope_radius)]
+            p = p[~rope_mask(p, head, rope_radius, back=back)]
         self.band_pub.publish(self._cloud([p[:, 0], p[:, 1], p[:, 2], p[:, 2]], ('x', 'y', 'z', 'intensity')))
 
     def publish_slice(self, fields):
@@ -827,6 +827,14 @@ def main(argv=None):
 
     history = collections.deque(maxlen=12)              # (system time, q, pelvis pos, quat) at 10 Hz: the lidar's rate
 
+    view = dict(ghost=True, ghost_shown=False, ghost_pose=None, rope=None)    # viewer only: the plan's ghost G1 (panel button)
+
+    def route_goal():
+        try:
+            return np.asarray(ex.planner.waypoints[-1], float)[:2]
+        except (IndexError, TypeError, ValueError):
+            return None
+
     def body_now():
         if args.self_filter == 'capsules':
             pelvis = ex._pelvis(ex.state) if ex.state is not None else None
@@ -834,15 +842,16 @@ def main(argv=None):
         if not history:
             return None
         h = list(history)
+        head = head_point(kin, h[-1][1], h[-1][2], h[-1][3])
+        view['rope'] = (head, rope_back(head, route_goal(), h[-1][3]))     # the band shown in the viewer uses the same
         return dict(t=np.array([x[0] for x in h]), q=np.array([x[1] for x in h]), pos=np.array([x[2] for x in h]),
-                    quat=np.array([x[3] for x in h]), grip=args.grip_radius, rope=head_point(kin, h[-1][1], h[-1][2], h[-1][3]),
+                    quat=np.array([x[3] for x in h]), grip=args.grip_radius, rope=head, rope_back=view['rope'][1],
                     rope_radius=args.rope_radius,
                     sweep=args.self_sweep,
                     capsules=(body_capsules(kin, h[-1][1], h[-1][2], h[-1][3], args.rope_radius) if args.self_filter == 'both' else None))
     worker.body_source = body_now
     worker.start_prefetch()      # the cloud is parsed off the control step (real / both)
     world = dict(scene=scene, scenes=available_scenes(), cursor=None)
-    view = dict(ghost=True, ghost_shown=False, ghost_pose=None)    # viewer only: the plan's ghost G1 (panel button)
     GHOST_AHEAD_S = 1.0          # where the plan puts the robot 1 s from now (plan_t <= ~1 s: inside the 2 s chunk)
 
     def set_speed(text):
@@ -1193,7 +1202,8 @@ def main(argv=None):
                     last_slice = ex.fields
                     bridge.publish_slice(ex.fields)
                 if n % 50 == 7 and bridge.band_pub.get_subscription_count():                  # 1 Hz: the lidar the fields use
-                    bridge.publish_band(head_point(kin, *history[-1][1:4]) if history else None, args.rope_radius)
+                    rope = view.get('rope')
+                    bridge.publish_band(None if rope is None else rope[0], args.rope_radius, None if rope is None else rope[1])
                 if n % 100 == 12 and ex.fields is not None and ex.fields is not last_cube and bridge.cube_pub.get_subscription_count():
                     last_cube = ex.fields
                     bridge.publish_cube(ex.fields)

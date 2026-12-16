@@ -1,0 +1,37 @@
+{
+ "scene_id": "sr_beam_116_3m",
+ "start": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "goal": [
+  3.0,
+  0.0,
+  0.75
+ ],
+ "boxes": [
+  {
+   "name": "1_beam_116_0",
+   "category": "beam",
+   "center": [
+    1.5,
+    0.0,
+    1.38
+   ],
+   "half_size": [
+    0.08,
+    1.0,
+    0.22
+   ],
+   "yaw": 0.0,
+   "item": 1
+  }
+ ],
+ "source": "ROB8501 real-robot trials (17 Dec 2026): beam_116 1.5 m ahead, goal 3 m ahead, as presentation3/tools/sim_sr.py; start at origin facing +x",
+ "room_dimensions": [
+  4.0,
+  2.0,
+  1.6
+ ]
+}

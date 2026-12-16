@@ -1,0 +1,20 @@
+{
+ "scene_id": "sr_walk_3m",
+ "start": [
+  0.0,
+  0.0,
+  0.0
+ ],
+ "goal": [
+  3.0,
+  0.0,
+  0.75
+ ],
+ "boxes": [],
+ "source": "ROB8501 real-robot trials (17 Dec 2026): flat floor 1.5 m ahead, goal 3 m ahead, as presentation3/tools/sim_sr.py; start at origin facing +x",
+ "room_dimensions": [
+  4.0,
+  2.0,
+  1.6
+ ]
+}

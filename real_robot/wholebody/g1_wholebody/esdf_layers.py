@@ -31,6 +31,13 @@ ROPE_RADIUS_M = 0.20           # gantry rope: a vertical column of this radius u
 HEAD_RADIUS_M = 0.15           # and a ball round the head where it leaves the harness. Since 2026-12-16; it was a 0.5 m
                                # column above 1.0-1.2 m round the pelvis axis, which also took a ball or a person at
                                # the hands (bag 4) and, as a capsule, reached down to 0.7 m with its round end
+ROPE_CONE_SLOPE = 1.0          # and, behind the head (away from the goal), a cone: radius ROPE_RADIUS_M + slope * height
+ROPE_CONE_BELOW_M = 0.10       # above (head - this). The crane lags, so the rope trails back from the harness at up to
+                               # ~45 deg, at 1.3-1.4 m: inside the obstacle band, outside the column; it was an obstacle
+                               # behind the robot that pushed it forward (16 Dec 2026, real walls). Only behind: a beam
+                               # ahead of or over the head stays an obstacle
+ROPE_LOW_M = 0.20              # the head ball, the column and the cone sit this much lower (16 Dec 2026, from the viewer: the rope
+                               # leaves the harness on the back, below the head site)
 STAMP_MAX_VOXELS = 3000        # more dynamic voxels than this are stamped from 8 cm centres (marked occupied at 4 cm)
 FREE_SDF = float(np.linalg.norm(np.array(WINDOW) * DX))     # training's sdf of an empty window
 
@@ -132,8 +139,9 @@ def body_capsules(kin, q, pos, quat, rope_radius=ROPE_RADIUS_M):
     for t in sites.values():
         p = at(t); a.append(p); b.append(p); r.append(BODY_RADIUS_M)
     head = at(sites['head'])
-    a.append(head); b.append(head); r.append(HEAD_RADIUS_M)                              # the head ball
-    a.append(head + [0., 0., rope_radius]); b.append(np.r_[head[:2], 5.]); r.append(rope_radius)   # the rope: from the
+    low = head - [0., 0., ROPE_LOW_M]                                                    # as rope_mask
+    a.append(low); b.append(low); r.append(HEAD_RADIUS_M)                                # the head ball
+    a.append(low + [0., 0., rope_radius]); b.append(np.r_[head[:2], 5.]); r.append(rope_radius)   # the rope: from the
     return np.array(a), np.array(b), np.array(r)                                         # head up (round end at its height)
 
 
@@ -144,11 +152,27 @@ def head_point(kin, q, pos, quat):
     return quat_matrix(quat) @ sites['head'][:3, 3] + np.asarray(pos, float)
 
 
-def rope_mask(points, head, rope_radius=ROPE_RADIUS_M, head_radius=HEAD_RADIUS_M):
+def rope_mask(points, head, rope_radius=ROPE_RADIUS_M, head_radius=HEAD_RADIUS_M, back=None,
+              slope=ROPE_CONE_SLOPE, below=ROPE_CONE_BELOW_M, low=ROPE_LOW_M):
     """Points that are the gantry rope: within head_radius of the head, or above it within rope_radius of the vertical
-    through it."""
-    p = np.asarray(points)[:, :3]; h = np.asarray(head, float)
-    return (np.linalg.norm(p - h, axis=1) < head_radius) | ((p[:, 2] >= h[2]) & (np.linalg.norm(p[:, :2] - h[:2], axis=1) < rope_radius))
+    through it, or (back: horizontal unit vector away from the goal) behind the head in the cone that widens by
+    `slope` per metre of height from `below` under the head. The ball, the column and the cone are `low` lower than the head."""
+    p = np.asarray(points)[:, :3]; h = np.asarray(head, float); hl = h - [0., 0., low]
+    horiz = np.linalg.norm(p[:, :2] - h[:2], axis=1)
+    mask = (np.linalg.norm(p - hl, axis=1) < head_radius) | ((p[:, 2] >= hl[2]) & (horiz < rope_radius))
+    if back is not None:
+        dz = p[:, 2] - (hl[2] - below)
+        mask |= (dz >= 0) & ((p[:, :2] - h[:2]) @ np.asarray(back, float)[:2] >= 0) & (horiz < rope_radius + slope * dz)
+    return mask
+
+
+def rope_back(head, goal_xy, quat_wxyz, near_m=0.3):
+    """Where the rope trails: away from the goal (the crane follows the robot), or behind the pelvis heading at the goal."""
+    v = np.asarray(head, float)[:2] - np.asarray(goal_xy, float)[:2] if goal_xy is not None else np.zeros(2)
+    if np.linalg.norm(v) < near_m:
+        from wholebody_core import quat_matrix
+        v = -quat_matrix(quat_wxyz)[:2, 0]
+    return v / max(np.linalg.norm(v), 1e-9)
 
 
 SURFACE_MARGIN_M = 0.06       # a lidar point this close to the robot's mesh surface is the robot (lidar noise ~2 cm; 6 cm
@@ -296,7 +320,7 @@ def remove_body(points, body):
         keep = ~body_surface().inside(p, body, body.get('grip', 0.), body.get('sweep', SCAN_SWEEP_S))
         rope = body.get('rope')
         if rope is not None:                                                  # gantry rope: head ball + column above it
-            keep &= ~rope_mask(p, rope, body.get('rope_radius', ROPE_RADIUS_M))
+            keep &= ~rope_mask(p, rope, body.get('rope_radius', ROPE_RADIUS_M), back=body.get('rope_back'))
         p = p[keep]
         if body.get('capsules') is not None:                                  # 'both': the capsules on top (generous)
             p = remove_body(p, body['capsules'])

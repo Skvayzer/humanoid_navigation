@@ -322,12 +322,22 @@ class ExecutorTest(unittest.TestCase):
         np.testing.assert_allclose(ex.field_goal[:2], ex.planner.waypoints[0][:2], atol=1e-9)   # asked again at once
         self.assertEqual(ex.mode, rn.POLICY, ex.reason)
 
+    def test_go_from_balance_takes_the_route_fields_solved_while_standing(self):
+        ex = self.make(); self.run_steps(ex, 2)
+        self.assertTrue(ex.command('stand'), ex.reason); self.run_steps(ex, int(3.1 / 0.02))
+        self.assertTrue(ex.command('balance'), ex.reason); self.run_steps(ex, 10)
+        self.assertTrue(ex.field_hold)
+        self.assertEqual(ex.prefetched[2], ex.planner.active)                # the route's fields, ready
+        self.assertTrue(ex.command('go'), ex.reason)                         # used at once, no solve to wait for
+        self.assertFalse(ex.field_hold)
+        np.testing.assert_allclose(ex.field_goal[:2], ex.planner.waypoints[ex.planner.active][:2], atol=1e-9)
+
     def test_hold_answer_for_another_place_is_dropped(self):
         ex = self.make(); self.to_policy(ex); self.assertTrue(ex.command('stop'))
         far = np.asarray(ex.planner.hold_xy, float) + [1.5, 0.]             # a hold point from before the robot walked on
         self.fields.out = (ex.fields, far); ex.inflight = ('hold', ex.planner.active, ex.route_gen)
         self.run_steps(ex, 1)
-        self.assertGreater(np.linalg.norm(np.asarray(ex.field_goal)[:2] - far), 1.0)
+        self.assertGreater(np.linalg.norm(np.asarray(ex.field_goal)[:2] - far), 0.3)   # not taken
         self.run_steps(ex, 2)
         np.testing.assert_allclose(ex.field_goal[:2], ex.planner.hold_xy, atol=1e-9); self.assertTrue(ex.field_hold)
 

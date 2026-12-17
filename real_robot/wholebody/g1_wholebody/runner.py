@@ -229,6 +229,7 @@ class Executor:
             if self.mode == STAND:
                 self._check_policy_preconditions(now); self._check_route()
                 self.builder_ready = False; self.planner.hold_xy = None; self.soft = None
+                self._route_fields(now)
                 return self._enter(POLICY, 'operator')
             if self.mode == POLICY and self.planner.hold_xy is not None:
                 if self.soft is not None:               # walk on only once the cause is gone
@@ -238,7 +239,7 @@ class Executor:
                         raise Fault('; '.join(causes))
                 self._check_route()
                 self.soft = None; self.reason = 'operator'
-                self.planner.hold_xy = None; self._request_fields(now, force=True)
+                self.planner.hold_xy = None; self._route_fields(now)
                 self._resume()
                 return True
         if name == 'joy' and self.mode == POLICY and self.soft is not None:
@@ -347,6 +348,10 @@ class Executor:
             if self.mode in (STAND_UP, STAND):
                 p.hold_xy = np.asarray(xy, float).copy()     # on the gantry the hold point follows the robot
             kind, index, goal = 'hold', p.active, p.hold_xy
+            # standing with its own fields in use: solve the route's fields too, so 'go' walks off at once
+            if not force and self.mode in (STAND, POLICY) and self.field_hold and not p.reached and p.waypoints \
+                    and (self.prefetched is None or self.prefetched[2] != p.active):
+                kind, index, goal = 'route', p.active, p.waypoints[p.active]
         else:
             kind, index, goal = 'current', p.active, p.waypoints[p.active]
             close = np.linalg.norm(np.asarray(p.waypoints[p.active]) - xy) < self.cfg.prefetch_radius_m
@@ -354,11 +359,23 @@ class Executor:
             if not force and close and nxt < len(p.waypoints) and (self.prefetched is None or self.prefetched[2] != nxt) \
                     and self.fields is not None:
                 kind, index, goal = 'next', nxt, p.waypoints[nxt]
-        if force or kind == 'next' or now >= self.next_field_request:
+        if force or kind in ('next', 'route') or now >= self.next_field_request:
             if self.fields_source.request(xy, goal):
                 self.inflight = (kind, index, self.route_gen)
-                if kind != 'next':
+                if kind not in ('next', 'route'):
                     self.next_field_request = now + p.period
+            elif force:                             # the worker is busy: ask again as soon as it is free
+                self.next_field_request = 0.
+
+    def _route_fields(self, now):
+        """'go' from standing: the route's fields solved while standing at once, else solve them now."""
+        p = self.planner
+        if self.prefetched is not None and self.prefetched[2] == p.active:
+            fields, goal, _ = self.prefetched; self.prefetched = None
+            self._take_fields(now, fields, goal)
+            self.next_field_request = now + p.period
+        else:
+            self._request_fields(now, force=True)
 
     def _take_fields(self, now, fields, goal, hold=False):
         previous_goal = self.field_goal
@@ -386,6 +403,13 @@ class Executor:
                 self.prefetched = (fields, goal, index)       # held until the switch
             elif index == p.active:
                 self._take_fields(now, fields, goal)          # the switch happened while it was being solved
+        elif kind == 'route':
+            if index == p.active and p.hold_xy is not None:
+                self.prefetched = (fields, goal, index)       # held until 'go'
+            elif index == p.active:
+                self._take_fields(now, fields, goal)          # 'go' came while it was being solved
+            else:
+                self.next_field_request = 0.
         elif kind == 'hold' and p.hold_xy is not None:
             if np.linalg.norm(np.asarray(goal, float)[:2] - p.hold_xy) <= self.cfg.hold_goal_tolerance_m:
                 self._take_fields(now, fields, goal, hold=True)
@@ -704,8 +728,11 @@ class Executor:
             tr.cancel()
         if tr.pending is not None and now - tr.pending['time'] > self.cfg.plan_stale_s:
             tr.cancel(); tr.drops += 1                  # the planner never answered: ask again
+        goal = None if self.field_goal is None else np.asarray(self.field_goal, float)[:2]
+        if tr.has_plan and goal is not None and self.plan_fields is not None \
+                and np.linalg.norm(goal - self.plan_fields) > .05:
+            tr.cancel(); tr.replan_in = 0.               # fields toward a new goal: replan now, not at the next interval
         if tr.due():
-            goal = None if self.field_goal is None else np.asarray(self.field_goal, float)[:2]
             if goal is not None and (self.plan_fields is None or np.linalg.norm(goal - self.plan_fields) > .05):
                 # fields toward another goal (waypoint switch, operator click): the route follows the new guidance.
                 # Lidar refreshes of the same goal keep the path (training's field is static; the planner's grid
